@@ -23,6 +23,10 @@ cc_library_static {
         "include",
     ],
     srcs: [
-        "Features.cpp",
+        "features.cpp",
+    ],
+    static_libs: [
+        "libgfxstream_common_logging",
+        "libgfxstream_common_utils",
     ],
 }

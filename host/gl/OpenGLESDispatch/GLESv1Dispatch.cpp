@@ -23,18 +23,8 @@
 #include <string.h>
 
 namespace gfxstream {
+namespace host {
 namespace gl {
-
-#define DEBUG 0
-
-#if DEBUG
-#define DPRINT(...) do { \
-    if (!VERBOSE_CHECK(gles1emu)) VERBOSE_ENABLE(gles1emu); \
-    VERBOSE_PRINT(gles1emu, __VA_ARGS__); \
-} while (0)
-#else
-#define DPRINT(...)
-#endif
 
 // An unimplemented function which prints out an error message.
 // To make it consistent with the guest, all GLES1 functions not supported by
@@ -135,4 +125,5 @@ void *gles1_dispatch_get_proc_func(const char *name, void *userData)
 }
 
 }  // namespace gl
+}  // namespace host
 }  // namespace gfxstream

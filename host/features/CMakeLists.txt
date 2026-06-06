@@ -23,9 +23,12 @@ if (NOT TARGET gfxstream_features)
 
     add_library(
         gfxstream_features
-        Features.cpp)
+        features.cpp)
     target_link_libraries(
         gfxstream_features
         PUBLIC
-        gfxstream_features.headers)
+        gfxstream_features.headers
+        gfxstream_common_base
+        gfxstream_common_logging
+        gfxstream_common_utils)
 endif()

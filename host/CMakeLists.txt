@@ -12,6 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
+if(CONFIG_AEMU)
+    add_compile_definitions(GFXSTREAM_BUILD_WITH_SNAPSHOT_SUPPORT)
+    add_compile_definitions(CONFIG_AEMU)
+endif()
+
+add_compile_definitions(VK_BASE_VERSION_1_0)
+add_compile_definitions(VK_BASE_VERSION_1_1)
+add_compile_definitions(VK_BASE_VERSION_1_2)
+add_compile_definitions(VK_BASE_VERSION_1_3)
+add_compile_definitions(VK_BASE_VERSION_1_4)
+add_compile_definitions(VK_COMPUTE_VERSION_1_0)
+add_compile_definitions(VK_COMPUTE_VERSION_1_1)
+add_compile_definitions(VK_COMPUTE_VERSION_1_2)
+add_compile_definitions(VK_COMPUTE_VERSION_1_3)
+add_compile_definitions(VK_COMPUTE_VERSION_1_4)
+add_compile_definitions(VK_GRAPHICS_VERSION_1_0)
+add_compile_definitions(VK_GRAPHICS_VERSION_1_1)
+add_compile_definitions(VK_GRAPHICS_VERSION_1_2)
+add_compile_definitions(VK_GRAPHICS_VERSION_1_3)
+add_compile_definitions(VK_GRAPHICS_VERSION_1_4)
+
 add_library(
         gfxstream_backend_headers
         INTERFACE)
@@ -21,12 +43,10 @@ target_include_directories(
         include)
 
 add_subdirectory(address_space)
-add_subdirectory(backend)
+add_subdirectory(common)
 add_subdirectory(features)
-add_subdirectory(health)
 add_subdirectory(iostream)
 add_subdirectory(library)
-add_subdirectory(metrics)
 add_subdirectory(snapshot)
 add_subdirectory(tracing)
 add_subdirectory(decoder_common)
@@ -42,7 +62,6 @@ target_link_libraries(
     INTERFACE
     gfxstream_features.headers
     gfxstream_host_decoder_common
-    gfxstream_host_health
     gfxstream_host_snapshot.headers
     gfxstream_host_renderdoc
     )
@@ -57,46 +76,40 @@ add_subdirectory(gl)
 add_subdirectory(renderControl_dec)
 add_subdirectory(vulkan)
 
-
-if(CONFIG_AEMU)
-    add_compile_definitions(GFXSTREAM_BUILD_WITH_SNAPSHOT_SUPPORT)
-    add_compile_definitions(CONFIG_AEMU)
-endif()
-
 # Stream server core
 set(stream-server-core-sources
-    Buffer.cpp
-    ChannelStream.cpp
-    ColorBuffer.cpp
-    FrameBuffer.cpp
-    Hwc2.cpp
-    PostWorker.cpp
-    PostWorkerGl.cpp
-    ReadBuffer.cpp
-    RenderChannelImpl.cpp
-    RenderControl.cpp
-    RendererImpl.cpp
-    RenderLibImpl.cpp
-    RenderThread.cpp
-    RenderThreadInfo.cpp
-    RenderWindow.cpp
-    RingStream.cpp
-    SyncThread.cpp
-    VirtioGpuContext.cpp
-    VirtioGpuFrontend.cpp
-    VirtioGpuPipe.cpp
-    VirtioGpuResource.cpp
-    VirtioGpuRingBlob.cpp
-    VirtioGpuTimelines.cpp
-    VsyncThread.cpp)
+    buffer.cpp
+    channel_stream.cpp
+    color_buffer.cpp
+    frame_buffer.cpp
+    hwc2.cpp
+    post_worker.cpp
+    post_worker_gl.cpp
+    read_buffer.cpp
+    render_channel_impl.cpp
+    render_control.cpp
+    renderer_impl.cpp
+    render_lib_impl.cpp
+    render_thread.cpp
+    render_thread_info.cpp
+    render_window.cpp
+    ring_stream.cpp
+    sync_thread.cpp
+    virtio_gpu_context.cpp
+    virtio_gpu_frontend.cpp
+    virtio_gpu_pipe.cpp
+    virtio_gpu_resource.cpp
+    virtio_gpu_ring_blob.cpp
+    virtio_gpu_timelines.cpp
+    vsync_thread.cpp)
 if (APPLE)
-    set(stream-server-core-platform-sources NativeSubWindow_cocoa.mm)
+    set(stream-server-core-platform-sources native_sub_window_cocoa.mm)
 elseif (WIN32)
-    set(stream-server-core-platform-sources NativeSubWindow_win32.cpp)
+    set(stream-server-core-platform-sources native_sub_window_win32.cpp)
 elseif (QNX)
-    set(stream-server-core-platform-sources NativeSubWindow_qnx.cpp)
+    set(stream-server-core-platform-sources native_sub_window_qnx.cpp)
 else()
-    set(stream-server-core-platform-sources NativeSubWindow_x11.cpp)
+    set(stream-server-core-platform-sources native_sub_window_x11.cpp)
 endif()
 
 
@@ -120,12 +133,10 @@ target_link_libraries(
         gfxstream_features
         gfxstream_glm_headers
         gfxstream_host_address_space
-        gfxstream_host_backend
+        gfxstream_host_common
         gfxstream_host_decoder_common
-        gfxstream_host_health
         gfxstream_host_iostream
         gfxstream_host_library
-        gfxstream_host_metrics
         gfxstream_host_renderdoc
         gfxstream_host_snapshot.headers
         gfxstream_host_tracing
@@ -133,6 +144,7 @@ target_link_libraries(
         gfxstream_openglesdispatch
         gfxstream-gl-server
         gfxstream-vulkan-server
+        gfxstream_xcb_headers
         GLES_CM_translator_static
         renderControl_dec
         )
@@ -163,8 +175,7 @@ target_compile_options(
     PRIVATE
     -Wall
     -Wextra
-    # TODO: renable
-    # -Werror
+    -Werror
     -Wno-missing-field-initializers
     -Wno-unused-parameter
     -Wno-unused-private-field
@@ -178,14 +189,14 @@ add_library(
     gfxstream_backend
     SHARED
     render_api.cpp
-    virtio-gpu-gfxstream-renderer.cpp)
+    virtio_gpu_gfxstream_renderer.cpp)
 
 target_link_libraries(
     gfxstream_backend
     PUBLIC
     gfxstream_common_utils
     gfxstream_features
-    gfxstream_host_backend
+    gfxstream_host_common
     gfxstream_host_tracing
     gfxstream_backend_static
     PRIVATE
@@ -240,7 +251,8 @@ endfunction()
     # Backend unit tests
     add_executable(
         gfxstream_backend_unittests
-        gfxstream_unittest.cpp)
+        gfxstream_unittest.cpp
+        features/features_unittest.cpp)
     target_link_libraries(
         gfxstream_backend_unittests
         PRIVATE
@@ -253,8 +265,8 @@ endfunction()
     # Basic opengl rendering tests##################################################
     add_executable(
         OpenglRender_unittests
-        FrameBuffer_unittest.cpp
-        VsyncThread_unittest.cpp
+        frame_buffer_unittest.cpp
+        vsync_thread_unittest.cpp
         tests/GLES1Dispatch_unittest.cpp
         tests/DefaultFramebufferBlit_unittest.cpp
         tests/TextureDraw_unittest.cpp
@@ -263,10 +275,11 @@ endfunction()
     target_link_libraries(
         OpenglRender_unittests
         PRIVATE
-        gfxstream_host_testing_support
         gfxstream_backend_static
         gfxstream_common_base
-        gfxstream_host_backend
+        gfxstream_common_testenv
+        gfxstream_host_common
+        gfxstream_host_testing_support
         gmock
         gtest_main)
     if (LINUX)
@@ -303,29 +316,31 @@ endfunction()
         gfxstream_host_testing_support
         gfxstream_backend_static
         gfxstream_common_base
-        gfxstream_host_backend
+        gfxstream_host_common
         gtest_main)
     discover_tests(OpenglRender_snapshot_unittests)
 
     # Vulkan tests##################################################################
     add_executable(
         Vulkan_unittests
-        VirtioGpuTimelinesTests.cpp
-        vulkan/CompositorVk_unittest.cpp
-        vulkan/DisplayVk_unittest.cpp
-        vulkan/SwapChainStateVk_unittest.cpp
-        vulkan/VkDecoderGlobalState_unittest.cpp
-        vulkan/VkFormatUtils_unittest.cpp
-        vulkan/VkQsriTimeline_unittest.cpp
-        vulkan/VkUtilsTests.cpp
-        vulkan/Vulkan_unittest.cpp
+        virtio_gpu_timelines_tests.cpp
+        vulkan/compositor_vk_unittest.cpp
+        vulkan/display_vk_unittest.cpp
+        vulkan/swap_chain_state_vk_unittest.cpp
+        vulkan/vk_decoder_global_state_unittest.cpp
+        vulkan/vk_format_utils_unittest.cpp
+        vulkan/vk_qsri_timeline_unittest.cpp
+        vulkan/vk_utils_tests.cpp
+        vulkan/vulkan_unittest.cpp
     )
     target_link_libraries(
         Vulkan_unittests
         PRIVATE
-        gfxstream_host_testing_support
-        gfxstream_host_testing_oswindow_support
         gfxstream_backend_static
+        gfxstream_common_base
+        gfxstream_common_testenv
+        gfxstream_host_testing_oswindow_support
+        gfxstream_host_testing_support
         gfxstream-vulkan-server
         gtest
         gtest_main
