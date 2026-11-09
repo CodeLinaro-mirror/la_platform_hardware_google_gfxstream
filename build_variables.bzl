@@ -71,6 +71,7 @@ GFXSTREAM_HOST_FEATURE_DEFINES = [
         # No GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT: the snapshot
         # frontend needs the backend protos, which Android builds do not link.
         "GFXSTREAM_UNSTABLE_VULKAN_BLOB_COLOR_BUFFER=1",
+        "GFXSTREAM_UNSTABLE_VULKAN_EXTERNAL_SYNC=1",
     ],
     "//conditions:default": [
         "GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT=1",
