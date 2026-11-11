@@ -390,11 +390,7 @@ cc_test(
     srcs = [
         "vk_decoder_global_state_unittest.cpp",
     ],
-    additional_compiler_inputs = [
-        "vk_decoder_global_state.cpp",
-    ],
     copts = GFXSTREAM_HOST_COPTS,
-    features = ["-layering_check"],
     local_defines = GFXSTREAM_HOST_DEFINES,
     deps = [
         ":gfxstream_vulkan_server",
