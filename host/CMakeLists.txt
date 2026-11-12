@@ -321,6 +321,7 @@ endfunction()
         vulkan/device_op_tracker_unittest.cpp
         vulkan/display_vk_unittest.cpp
         vulkan/swap_chain_state_vk_unittest.cpp
+        vulkan/vk_common_operations_tests.cpp
         vulkan/vk_decoder_global_state_unittest.cpp
         vulkan/vk_decoder_internal_structs_tests.cpp
         vulkan/vk_decoder_snapshot_tests.cpp
@@ -328,6 +329,7 @@ endfunction()
         vulkan/vk_emulated_physical_device_memory_tests.cpp
         vulkan/vk_emulated_physical_device_queue_tests.cpp
         vulkan/vk_format_utils_unittest.cpp
+        vulkan/vk_memory_allocation_helper_tests.cpp
         vulkan/vk_qsri_timeline_unittest.cpp
         vulkan/vk_utils_tests.cpp
         vulkan/vulkan_unittest.cpp
@@ -374,6 +376,7 @@ endfunction()
 
     add_executable(
             Vulkan_integrationtests
+            vulkan/emulated_textures/testing/ComputePipelineRestoration_integrationtest.cpp
             vulkan/testing/VkDecoderTestDispatch.h
             vulkan/testing/VulkanTestHelper.cpp
     )
@@ -382,6 +385,7 @@ endfunction()
             PRIVATE
             gfxstream_backend_static
             gfxstream_common_base
+            gfxstream_common_testenv
             gfxstream-gl-server
             gfxstream-vulkan-server
             gfxstream_host_testing_support

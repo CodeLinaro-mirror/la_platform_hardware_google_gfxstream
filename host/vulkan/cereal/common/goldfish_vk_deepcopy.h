@@ -2688,6 +2688,10 @@ void deepcopy_VkGuestCapabilitiesGOOGLE(Allocator* alloc, VkStructureType rootTy
                                         const VkGuestCapabilitiesGOOGLE* from,
                                         VkGuestCapabilitiesGOOGLE* to);
 
+void deepcopy_VkHostPointerResolveGOOGLE(Allocator* alloc, VkStructureType rootType,
+                                         const VkHostPointerResolveGOOGLE* from,
+                                         VkHostPointerResolveGOOGLE* to);
+
 void deepcopy_VkDebugMetadataGOOGLE(Allocator* alloc, VkStructureType rootType,
                                     const VkDebugMetadataGOOGLE* from, VkDebugMetadataGOOGLE* to);
 

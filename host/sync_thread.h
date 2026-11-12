@@ -55,14 +55,16 @@ class SyncThread : public gfxstream::base::Thread {
     ~SyncThread();
 
     // |triggerWaitVk|: async wait with a given VkFence object.
-    // The |vkFence| argument is a *boxed* host Vulkan handle of the fence.
+    // The |vkFence| argument is a *boxed* host Vulkan handle of the fence. It is
+    // resolved when this is called, as the guest may destroy or reset the fence
+    // right after exporting it.
     //
     // We call vkWaitForFences() on host Vulkan device to wait for the fence.
     // After wait is over, the timeline will be incremented,
     // which should signal the guest-side fence FD / Zircon eventpair.
     // This method is how the goldfish sync virtual device
     // knows when to increment timelines / signal native fence FD's.
-    void triggerWaitVk(VkFence vkFence, uint64_t timeline);
+    void triggerWaitVk(vk::Boxed<VkFence> vkFence, uint64_t timeline);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     // |triggerWait|: async wait with a given EmulatedEglFenceSync object.
@@ -88,10 +90,12 @@ class SyncThread : public gfxstream::base::Thread {
 #endif
 
     // This increments the timeline after the QSRI completes.
-    void triggerWaitVkQsri(VkImage vkImage, uint64_t timeline);
+    void triggerWaitVkQsri(vk::Boxed<VkImage> vkImage, uint64_t timeline);
 
-    void triggerWaitVkWithCompletionCallback(VkFence fenceHandle, FenceCompletionCallback);
-    void triggerWaitVkQsriWithCompletionCallback(VkImage image, FenceCompletionCallback);
+    void triggerWaitVkWithCompletionCallback(vk::Boxed<VkFence> fenceHandle,
+                                             FenceCompletionCallback);
+    void triggerWaitVkQsriWithCompletionCallback(vk::Boxed<VkImage> image,
+                                                 FenceCompletionCallback);
     void triggerGeneral(FenceCompletionCallback, std::string description);
 
     // |cleanup|: for use with destructors and other cleanup functions.
@@ -133,7 +137,8 @@ class SyncThread : public gfxstream::base::Thread {
     // |doSyncThreadCmd| execute the actual task. These run on the sync thread.
     void doSyncThreadCmd(Command&& command, ThreadPool::WorkerId);
 
-    static int doSyncWaitVk(VkFence, std::function<void()> onComplete);
+    static int doSyncWaitVk(const vk::VkDecoderGlobalState::SyncFdFence& fence,
+                            std::function<void()> onComplete);
 
     // EGL objects / object handles specific to
     // a sync thread.

@@ -189,6 +189,10 @@ class VkDecoderGlobalState {
         gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
         VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount,
         VkQueueFamilyProperties2* pQueueFamilyProperties);
+    void on_vkGetPhysicalDeviceQueueFamilyProperties2KHR(
+        gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+        VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount,
+        VkQueueFamilyProperties2* pQueueFamilyProperties);
 
     // Override memory types advertised from host
     //
@@ -475,6 +479,49 @@ class VkDecoderGlobalState {
                                         VkImage image, const VkImageSubresource* pSubresource,
                                         VkSubresourceLayout* pLayout);
 
+    void on_vkGetImageSubresourceLayout2(gfxstream::base::BumpPool* pool,
+                                         VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                         VkImage image, const VkImageSubresource2* pSubresource,
+                                         VkSubresourceLayout2* pLayout);
+    void on_vkGetImageSubresourceLayout2KHR(gfxstream::base::BumpPool* pool,
+                                            VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                            VkImage image, const VkImageSubresource2* pSubresource,
+                                            VkSubresourceLayout2* pLayout);
+    void on_vkGetImageSubresourceLayout2EXT(gfxstream::base::BumpPool* pool,
+                                            VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                            VkImage image, const VkImageSubresource2* pSubresource,
+                                            VkSubresourceLayout2* pLayout);
+
+    VkResult on_vkCopyMemoryToImage(gfxstream::base::BumpPool* pool,
+                                    VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                    const VkCopyMemoryToImageInfo* pCopyMemoryToImageInfo);
+    VkResult on_vkCopyMemoryToImageEXT(gfxstream::base::BumpPool* pool,
+                                       VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                       const VkCopyMemoryToImageInfo* pCopyMemoryToImageInfo);
+
+    VkResult on_vkCopyImageToMemory(gfxstream::base::BumpPool* pool,
+                                    VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                    const VkCopyImageToMemoryInfo* pCopyImageToMemoryInfo);
+    VkResult on_vkCopyImageToMemoryEXT(gfxstream::base::BumpPool* pool,
+                                       VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                       const VkCopyImageToMemoryInfo* pCopyImageToMemoryInfo);
+
+    VkResult on_vkCopyImageToImage(gfxstream::base::BumpPool* pool,
+                                   VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                   const VkCopyImageToImageInfo* pCopyImageToImageInfo);
+    VkResult on_vkCopyImageToImageEXT(gfxstream::base::BumpPool* pool,
+                                      VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                      const VkCopyImageToImageInfo* pCopyImageToImageInfo);
+
+    VkResult on_vkTransitionImageLayout(gfxstream::base::BumpPool* pool,
+                                        VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                        uint32_t transitionCount,
+                                        const VkHostImageLayoutTransitionInfo* pTransitions);
+    VkResult on_vkTransitionImageLayoutEXT(gfxstream::base::BumpPool* pool,
+                                           VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                           uint32_t transitionCount,
+                                           const VkHostImageLayoutTransitionInfo* pTransitions);
+
     void on_vkGetImageMemoryRequirements2(gfxstream::base::BumpPool* pool,
                                           VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
                                           const VkImageMemoryRequirementsInfo2* pInfo,
@@ -514,6 +561,11 @@ class VkDecoderGlobalState {
                                   VkSnapshotApiCallHandle apiCallHandle,
                                   VkCommandBuffer commandBuffer,
                                   const VkDependencyInfo* pDependencyInfo);
+
+    void on_vkCmdPipelineBarrier2KHR(gfxstream::base::BumpPool* pool,
+                                     VkSnapshotApiCallHandle apiCallHandle,
+                                     VkCommandBuffer commandBuffer,
+                                     const VkDependencyInfo* pDependencyInfo);
 
     void on_vkCmdWaitEvents(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                             VkCommandBuffer commandBuffer, uint32_t eventCount,
@@ -556,8 +608,23 @@ class VkDecoderGlobalState {
                             VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
                             VkDeviceSize size, VkMemoryMapFlags flags, void** ppData);
 
+    VkResult on_vkMapMemory2(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+                             VkDevice device, const VkMemoryMapInfo* pMemoryMapInfo, void** ppData);
+
+    VkResult on_vkMapMemory2KHR(gfxstream::base::BumpPool* pool,
+                                VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                const VkMemoryMapInfo* pMemoryMapInfo, void** ppData);
+
     void on_vkUnmapMemory(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                           VkDevice device, VkDeviceMemory memory);
+
+    VkResult on_vkUnmapMemory2(gfxstream::base::BumpPool* pool,
+                               VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                               const VkMemoryUnmapInfo* pMemoryUnmapInfo);
+
+    VkResult on_vkUnmapMemory2KHR(gfxstream::base::BumpPool* pool,
+                                  VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                  const VkMemoryUnmapInfo* pMemoryUnmapInfo);
 
     uint8_t* getMappedHostPointer(VkDeviceMemory memory);
     VkDeviceSize getDeviceMemorySize(VkDeviceMemory memory);
@@ -630,6 +697,11 @@ class VkDecoderGlobalState {
     VkResult on_vkQueueSubmit2(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                                VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits,
                                VkFence fence);
+
+    VkResult on_vkQueueSubmit2KHR(gfxstream::base::BumpPool* pool,
+                                  VkSnapshotApiCallHandle apiCallHandle, VkQueue queue,
+                                  uint32_t submitCount, const VkSubmitInfo2* pSubmits,
+                                  VkFence fence);
 
     VkResult on_vkQueueWaitIdle(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
                                 VkQueue queue);
@@ -832,6 +904,14 @@ class VkDecoderGlobalState {
                                      VkCommandBuffer commandBuffer,
                                      const VkRenderPassBeginInfo* pRenderPassBegin,
                                      const VkSubpassBeginInfo* pSubpassBeginInfo);
+    void on_vkCmdBeginRendering(gfxstream::base::BumpPool* pool,
+                                VkSnapshotApiCallHandle apiCallHandle,
+                                VkCommandBuffer commandBuffer,
+                                const VkRenderingInfo* pRenderingInfo);
+    void on_vkCmdBeginRenderingKHR(gfxstream::base::BumpPool* pool,
+                                   VkSnapshotApiCallHandle apiCallHandle,
+                                   VkCommandBuffer commandBuffer,
+                                   const VkRenderingInfo* pRenderingInfo);
 
     VkResult on_vkCreateEvent(gfxstream::base::BumpPool* pool,
                               VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
@@ -1008,15 +1088,28 @@ class VkDecoderGlobalState {
 
     void on_DeviceLost();
 
-    // Fence waits
-    VkResult waitForFence(VkFence boxed_fence, uint64_t timeout);
+    // Fence waits for sync fds exported from VkFences.
+    //
+    // A sync fd captures the payload of the fence at the time of the export, and the guest may
+    // reset, destroy or recycle the VkFence right after exporting it. acquireSyncFdFence()
+    // resolves the boxed fence when the export is processed, and keeps the host fence from being
+    // recycled until the matching waitForSyncFdFence() returns. It does not block and does not
+    // take the global state lock, so it can be called from the VMM thread.
+    struct SyncFdFence {
+        VkFence fence = VK_NULL_HANDLE;
+        uint64_t id = 0;
+    };
+    SyncFdFence acquireSyncFdFence(Boxed<VkFence> boxed_fence);
+    // Must be called exactly once for each acquired fence. Returns VK_SUCCESS without waiting if
+    // the fence could not be resolved, or if its device has been destroyed since.
+    VkResult waitForSyncFdFence(const SyncFdFence& fence, uint64_t timeout);
 
     // Wait for present (vkQueueSignalReleaseImageANDROID). This explicitly
     // requires the image to be presented again versus how many times it's been
     // presented so far, so it ends up incrementing a "target present count"
     // for this image, and then waiting for the image to get vkQSRI'ed at least
     // that many times.
-    AsyncResult registerQsriCallback(VkImage boxed_image, VkQsriTimeline::Callback callback);
+    AsyncResult registerQsriCallback(Boxed<VkImage> boxed_image, VkQsriTimeline::Callback callback);
 
     // Transformations
     void deviceMemoryTransform_tohost(VkDeviceMemory* memory, uint32_t memoryCount,

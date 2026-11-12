@@ -5000,6 +5000,12 @@ void marshal_VkGuestCapabilitiesGOOGLE(VulkanStream* vkStream, VkStructureType r
 void unmarshal_VkGuestCapabilitiesGOOGLE(VulkanStream* vkStream, VkStructureType rootType,
                                          VkGuestCapabilitiesGOOGLE* forUnmarshaling);
 
+void marshal_VkHostPointerResolveGOOGLE(VulkanStream* vkStream, VkStructureType rootType,
+                                        const VkHostPointerResolveGOOGLE* forMarshaling);
+
+void unmarshal_VkHostPointerResolveGOOGLE(VulkanStream* vkStream, VkStructureType rootType,
+                                          VkHostPointerResolveGOOGLE* forUnmarshaling);
+
 #define OP_vkMapMemoryIntoAddressSpaceGOOGLE 20317
 #define OP_vkUpdateDescriptorSetWithTemplateSizedGOOGLE 20320
 #define OP_vkBeginCommandBufferAsyncGOOGLE 20321

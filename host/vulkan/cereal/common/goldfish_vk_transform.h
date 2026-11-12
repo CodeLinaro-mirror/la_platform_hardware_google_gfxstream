@@ -51,7 +51,9 @@ class VkDecoderGlobalState;
 
 #define LIST_NON_TRIVIAL_TRANSFORMED_TYPES(f) \
     f(VkExternalMemoryProperties)             \
-    f(VkImageCreateInfo)
+    f(VkImageCreateInfo)                      \
+    f(VkMemoryToImageCopy)                    \
+    f(VkImageToMemoryCopy)
 
 #define LIST_TRANSFORMED_TYPES(f)     \
     LIST_TRIVIAL_TRANSFORMED_TYPES(f) \
@@ -4457,6 +4459,12 @@ void transform_tohost_VkGuestCapabilitiesGOOGLE(VkDecoderGlobalState* resourceTr
 
 void transform_fromhost_VkGuestCapabilitiesGOOGLE(VkDecoderGlobalState* resourceTracker,
                                                   VkGuestCapabilitiesGOOGLE* toTransform);
+
+void transform_tohost_VkHostPointerResolveGOOGLE(VkDecoderGlobalState* resourceTracker,
+                                                 VkHostPointerResolveGOOGLE* toTransform);
+
+void transform_fromhost_VkHostPointerResolveGOOGLE(VkDecoderGlobalState* resourceTracker,
+                                                   VkHostPointerResolveGOOGLE* toTransform);
 
 void transform_tohost_VkDebugMetadataGOOGLE(VkDecoderGlobalState* resourceTracker,
                                             VkDebugMetadataGOOGLE* toTransform);
