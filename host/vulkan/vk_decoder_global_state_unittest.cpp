@@ -27,6 +27,7 @@
 #include <unordered_set>
 
 #include "gfxstream/testing/TestUtils.h"
+#include "vk_reconstruction.h"
 
 namespace gfxstream {
 namespace host {
@@ -525,6 +526,137 @@ struct VkDecoderGlobalStateTestPeer {
     CommandBufferInfo commandBufferInfo(VkCommandBuffer unboxedCmdBuf) {
         std::lock_guard<std::mutex> lock(impl.mMutex);
         return impl.mCommandBufferInfo.at(unboxedCmdBuf);
+    }
+
+    bool needsShadowImageBindForTest(VulkanDispatch* vk, VkDevice unboxedDevice,
+                                     VkImage unboxedImage, HandleType boundColorBuffer) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        MemoryInfo memInfo = {};
+        memInfo.device = unboxedDevice;
+        memInfo.boundColorBuffer = boundColorBuffer;
+        const ImageInfo* imgInfo = gfxstream::base::find(impl.mImageInfo, unboxedImage);
+        return impl.needsShadowImageBindLocked(vk, unboxedDevice, &memInfo, unboxedImage, imgInfo);
+    }
+
+    void attachCompressInfoForTest(VkDevice unboxedDevice, VkImage unboxedImage) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        ImageInfo& imgInfo = impl.mImageInfo.at(unboxedImage);
+        imgInfo.compressInfo = std::make_unique<CompressedImageInfo>(unboxedDevice);
+        imgInfo.compressInfo->setOutputImage(unboxedImage);
+    }
+
+    void attachAnbInfoForTest(VkImage unboxedImage) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        ImageInfo& imgInfo = impl.mImageInfo.at(unboxedImage);
+        imgInfo.anbInfo = std::unique_ptr<AndroidNativeBufferInfo>(new AndroidNativeBufferInfo());
+    }
+
+    struct ScopedGlobalState {
+        VkDecoderGlobalState state;
+        explicit ScopedGlobalState(bool queueSubmitWithCommandsEnabled) {
+            EXPECT_EQ(nullptr, sGlobalDecoderState);
+            state.mImpl->mTestFeatures.VulkanQueueSubmitWithCommands.setEnabled(
+                queueSubmitWithCommandsEnabled);
+            sGlobalDecoderState = &state;
+        }
+        ~ScopedGlobalState() { sGlobalDecoderState = nullptr; }
+    };
+
+    bool performShadowImageBindForTest(VulkanDispatch* vk, VkDevice unboxedDevice,
+                                       VkDeviceMemory unboxedMemory, uint32_t memoryIndex,
+                                       VkDeviceSize memorySize, VkImage* unboxedImage,
+                                       VkDeviceSize memoryOffset = 0) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        DeviceInfo* devInfo = gfxstream::base::find(impl.mDeviceInfo, unboxedDevice);
+        MemoryInfo memInfo = {};
+        memInfo.device = unboxedDevice;
+        memInfo.memoryIndex = memoryIndex;
+        memInfo.size = memorySize;
+        ImageInfo* imgInfo = gfxstream::base::find(impl.mImageInfo, *unboxedImage);
+        return impl.performShadowImageBindLocked(vk, unboxedDevice, devInfo, &memInfo, unboxedImage,
+                                                 &imgInfo, unboxedMemory, memoryOffset);
+    }
+
+    VkImageTiling imageTiling(VkImage unboxedImage) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        return impl.mImageInfo.at(unboxedImage).imageCreateInfoShallow.tiling;
+    }
+
+    VkImageUsageFlags imageUsage(VkImage unboxedImage) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        return impl.mImageInfo.at(unboxedImage).imageCreateInfoShallow.usage;
+    }
+
+    bool isShadowedImage(VkImage unboxedImage) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        return std::holds_alternative<ImageInfo::ShadowedImageMemory>(
+            impl.mImageInfo.at(unboxedImage).memoryState);
+    }
+
+    void setupShadowImageBarrierScenarioForTest(VkDevice unboxedDevice,
+                                                VkCommandBuffer unboxedCmdBuf, VkImage optimalImage,
+                                                VkImage linearImage, VkDeviceMemory linearMem,
+                                                VkDeviceMemory optimalMem,
+                                                bool markRenderedInCmdBuffer,
+                                                VkImageLayout preBarrierLayout =
+                                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        DeviceInfo& devInfo = impl.mDeviceInfo[unboxedDevice];
+        devInfo.emulateTextureEtc2 = false;
+        devInfo.emulateTextureAstc = false;
+
+        ImageInfo& imgInfo = impl.mImageInfo[optimalImage];
+        imgInfo.device = unboxedDevice;
+        imgInfo.imageCreateInfoShallow.extent = {64, 64, 1};
+        imgInfo.layout =
+            markRenderedInCmdBuffer ? preBarrierLayout : VK_IMAGE_LAYOUT_UNDEFINED;
+        imgInfo.memoryState = ImageInfo::ShadowedImageMemory{
+            .linearImage = linearImage,
+            .linearImageMemory = linearMem,
+            .linearImageLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+            .optimalImage = optimalImage,
+            .optimalImageMemory = optimalMem,
+        };
+
+        CommandBufferInfo& cmdInfo = impl.mCommandBufferInfo[unboxedCmdBuf];
+        cmdInfo = {};
+        cmdInfo.device = unboxedDevice;
+        if (markRenderedInCmdBuffer) {
+            cmdInfo.renderedShadowImages.insert(optimalImage);
+            cmdInfo.imageLayouts[optimalImage] = preBarrierLayout;
+        }
+    }
+
+    void cmdPipelineBarrierForTest(Boxed<VkCommandBuffer> boxedCmdBuf,
+                                   VkImageMemoryBarrier* barrier) {
+        gfxstream::base::BumpPool pool;
+        impl.on_vkCmdPipelineBarrier(&pool, kInvalidSnapshotApiCallHandle, boxedCmdBuf,
+                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                                     nullptr, 1, barrier);
+    }
+
+    void cmdPipelineBarrier2ForTest(Boxed<VkCommandBuffer> boxedCmdBuf,
+                                    VkImageMemoryBarrier2* barrier2) {
+        gfxstream::base::BumpPool pool;
+        VkDependencyInfo depInfo = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .pNext = nullptr,
+            .dependencyFlags = 0,
+            .memoryBarrierCount = 0,
+            .pMemoryBarriers = nullptr,
+            .bufferMemoryBarrierCount = 0,
+            .pBufferMemoryBarriers = nullptr,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = barrier2,
+        };
+        impl.on_vkCmdPipelineBarrier2(&pool, kInvalidSnapshotApiCallHandle, boxedCmdBuf, &depInfo);
+    }
+
+    bool isImageMarkedRenderedInCmdBuffer(VkCommandBuffer unboxedCmdBuf, VkImage optimalImage) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        const auto& set = impl.mCommandBufferInfo.at(unboxedCmdBuf).renderedShadowImages;
+        return set.find(optimalImage) != set.end();
     }
 };
 
@@ -2956,6 +3088,824 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceWithPendingWaitNotRe
 
     mPeer.destroyFence(mBoxedDevice, boxedFence2);
     mPeer.destroyFence(mBoxedDevice, boxedFence3);
+}
+
+TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
+       ShadowImageBindReplacesOptimalWithLinearWhenSnapshotsEnabled) {
+    VkDevice boxedDevice = registerRig();
+    mInstanceVk.vkGetPhysicalDeviceFormatProperties =
+        [](VkPhysicalDevice, VkFormat, VkFormatProperties* pFormatProperties) {
+            *pFormatProperties = {};
+            pFormatProperties->linearTilingFeatures =
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        };
+    static VkImageUsageFlags sLastLinearCreatedUsage = 0;
+    static VkImageUsageFlags sDisallowedLinearUsage = 0;
+    sLastLinearCreatedUsage = 0;
+    sDisallowedLinearUsage = kTransferUsage;
+    mDeviceVk.vkCreateImage = [](VkDevice, const VkImageCreateInfo* pCreateInfo,
+                                 const VkAllocationCallbacks*, VkImage* pImage) -> VkResult {
+        sLastCreatedUsage = pCreateInfo->usage;
+        sLastCreatedStencilUsage = getStencilUsage(pCreateInfo);
+        if (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) {
+            sLastLinearCreatedUsage = pCreateInfo->usage;
+            // Simulate a host ICD whose linearTilingFeatures support COLOR_ATTACHMENT/SAMPLED
+            // without the disallowed transfer usage: linear replacement must not inherit
+            // snapshot-injected transfer usage validated only for VK_IMAGE_TILING_OPTIMAL.
+            if ((pCreateInfo->usage & sDisallowedLinearUsage) != 0) {
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+        }
+        *pImage = reinterpret_cast<VkImage>(sNextImageId++);
+        return VK_SUCCESS;
+    };
+    mDeviceVk.vkGetImageMemoryRequirements = [](VkDevice, VkImage,
+                                                VkMemoryRequirements* pMemoryRequirements) {
+        pMemoryRequirements->size = 4096;
+        pMemoryRequirements->alignment = 256;
+        pMemoryRequirements->memoryTypeBits = 0x1;
+    };
+    static VkImage sBoundImage = VK_NULL_HANDLE;
+    sBoundImage = VK_NULL_HANDLE;
+    mDeviceVk.vkBindImageMemory = [](VkDevice, VkImage image, VkDeviceMemory,
+                                     VkDeviceSize) -> VkResult {
+        sBoundImage = image;
+        return VK_SUCCESS;
+    };
+
+    const VkImageUsageFlags guestUsage =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImageCreateInfo ci = makeBaseImageCreateInfo(guestUsage);
+    VkImage rawBoxedImage = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &rawBoxedImage));
+    EXPECT_EQ(guestUsage | kTransferUsage, sLastCreatedUsage);
+    Boxed<VkImage> boxedImage(rawBoxedImage);
+    VkImage originalUnboxedImage = unbox_VkImage(boxedImage);
+    ASSERT_NE(VK_NULL_HANDLE, originalUnboxedImage);
+    EXPECT_EQ(VK_IMAGE_TILING_OPTIMAL, mPeer.imageTiling(originalUnboxedImage));
+
+    VkDeviceMemory unboxedMem = reinterpret_cast<VkDeviceMemory>(0xe200'0000ULL);
+    VkImage currentUnboxedImage = originalUnboxedImage;
+    ASSERT_TRUE(mPeer.performShadowImageBindForTest(&mDeviceVk, mUnboxedDev, unboxedMem,
+                                                    /*memoryIndex=*/0, /*memorySize=*/4096,
+                                                    &currentUnboxedImage));
+    EXPECT_NE(originalUnboxedImage, currentUnboxedImage);
+    EXPECT_EQ(currentUnboxedImage, sBoundImage);
+    EXPECT_EQ(currentUnboxedImage, unbox_VkImage(boxedImage));
+    EXPECT_EQ(boxedImage, unboxed_to_boxed_non_dispatchable_VkImage(currentUnboxedImage));
+    EXPECT_EQ(VK_IMAGE_TILING_LINEAR, mPeer.imageTiling(currentUnboxedImage));
+    EXPECT_EQ(guestUsage, sLastLinearCreatedUsage);
+    EXPECT_EQ(guestUsage, mPeer.imageUsage(currentUnboxedImage));
+    EXPECT_FALSE(mPeer.isShadowedImage(currentUnboxedImage));
+
+    // Guest-requested TRANSFER_SRC_BIT must be preserved while snapshot-injected TRANSFER_DST_BIT
+    // is omitted on the linear replacement image.
+    sDisallowedLinearUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags guestUsageWithTransferSrc =
+        guestUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageCreateInfo ciWithTransferSrc = makeBaseImageCreateInfo(guestUsageWithTransferSrc);
+    VkImage rawBoxedImage2 = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              mPeer.createImage(&mPool, boxedDevice, &ciWithTransferSrc, &rawBoxedImage2));
+    EXPECT_EQ(guestUsage | kTransferUsage, sLastCreatedUsage);
+    Boxed<VkImage> boxedImage2(rawBoxedImage2);
+    VkImage originalUnboxedImage2 = unbox_VkImage(boxedImage2);
+    VkImage currentUnboxedImage2 = originalUnboxedImage2;
+    ASSERT_TRUE(mPeer.performShadowImageBindForTest(&mDeviceVk, mUnboxedDev, unboxedMem,
+                                                    /*memoryIndex=*/0, /*memorySize=*/4096,
+                                                    &currentUnboxedImage2));
+    EXPECT_NE(originalUnboxedImage2, currentUnboxedImage2);
+    EXPECT_EQ(guestUsageWithTransferSrc, sLastLinearCreatedUsage);
+    EXPECT_EQ(guestUsageWithTransferSrc, mPeer.imageUsage(currentUnboxedImage2));
+    EXPECT_FALSE(mPeer.isShadowedImage(currentUnboxedImage2));
+}
+
+TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
+       ShadowImageBindSkipsLinearReplacementWhenCompressInfoOrAnbInfoPresent) {
+    VkDevice boxedDevice = registerRig();
+    mInstanceVk.vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat,
+                                                         VkFormatProperties* pFormatProperties) {
+        *pFormatProperties = {};
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    };
+    mDeviceVk.vkGetImageMemoryRequirements = [](VkDevice, VkImage,
+                                                VkMemoryRequirements* pMemoryRequirements) {
+        pMemoryRequirements->size = 4096;
+        pMemoryRequirements->alignment = 256;
+        pMemoryRequirements->memoryTypeBits = 0x1;
+    };
+    static uint64_t sNextAllocMemId = 0xe300'0000ULL;
+    mDeviceVk.vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo*,
+                                    const VkAllocationCallbacks*,
+                                    VkDeviceMemory* pMemory) -> VkResult {
+        *pMemory = reinterpret_cast<VkDeviceMemory>(sNextAllocMemId++);
+        return VK_SUCCESS;
+    };
+    mDeviceVk.vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {};
+    mDeviceVk.vkBindImageMemory = [](VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) -> VkResult {
+        return VK_SUCCESS;
+    };
+    static std::unordered_map<VkImage, int> sDestroyCounts;
+    sDestroyCounts.clear();
+    mDeviceVk.vkDestroyImage = [](VkDevice, VkImage image, const VkAllocationCallbacks*) {
+        ++sDestroyCounts[image];
+    };
+
+    const VkImageCreateInfo ci =
+        makeBaseImageCreateInfo(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    const VkDeviceMemory unboxedMem = reinterpret_cast<VkDeviceMemory>(0xe200'0000ULL);
+
+    // 1. Image owning CompressedImageInfo must be excluded from needsShadowImageBindLocked and
+    // must never have its mOutputImage destroyed/replaced by performShadowImageBindLocked.
+    VkImage rawCompressedBoxed = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &rawCompressedBoxed));
+    const VkImage compressedOutputImage = unbox_VkImage(Boxed<VkImage>(rawCompressedBoxed));
+    mPeer.attachCompressInfoForTest(mUnboxedDev, compressedOutputImage);
+
+    EXPECT_FALSE(mPeer.needsShadowImageBindForTest(&mDeviceVk, mUnboxedDev, compressedOutputImage,
+                                                   /*boundColorBuffer=*/1));
+    VkImage currentCompressedImage = compressedOutputImage;
+    ASSERT_TRUE(mPeer.performShadowImageBindForTest(&mDeviceVk, mUnboxedDev, unboxedMem,
+                                                    /*memoryIndex=*/0, /*memorySize=*/4096,
+                                                    &currentCompressedImage));
+    EXPECT_EQ(compressedOutputImage, currentCompressedImage);
+    EXPECT_EQ(0, sDestroyCounts[compressedOutputImage]);
+
+    // 2. Image owning AndroidNativeBufferInfo must also be excluded from needsShadowImageBindLocked
+    // and linear replacement.
+    VkImage rawAnbBoxed = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &rawAnbBoxed));
+    const VkImage anbImage = unbox_VkImage(Boxed<VkImage>(rawAnbBoxed));
+    mPeer.attachAnbInfoForTest(anbImage);
+
+    EXPECT_FALSE(mPeer.needsShadowImageBindForTest(&mDeviceVk, mUnboxedDev, anbImage,
+                                                   /*boundColorBuffer=*/1));
+    VkImage currentAnbImage = anbImage;
+    ASSERT_TRUE(mPeer.performShadowImageBindForTest(&mDeviceVk, mUnboxedDev, unboxedMem,
+                                                    /*memoryIndex=*/0, /*memorySize=*/4096,
+                                                    &currentAnbImage));
+    EXPECT_EQ(anbImage, currentAnbImage);
+    EXPECT_EQ(0, sDestroyCounts[anbImage]);
+}
+
+TEST(VkDecoderGlobalStateShadowImageBarrierTest,
+     PostRenderBarrierFromUndefinedIsTreatedAsReleaseInsteadOfAcquire) {
+    struct RecordedEvent {
+        enum class Kind { ImageBarrier, CopyImage } kind;
+        VkImage image = VK_NULL_HANDLE;
+        VkImageLayout oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImageLayout newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage copySrc = VK_NULL_HANDLE;
+        VkImage copyDst = VK_NULL_HANDLE;
+    };
+    static std::vector<RecordedEvent> sEvents;
+
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch vk = {};
+    vk.vkCmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags,
+                                 VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
+                                 const VkBufferMemoryBarrier*, uint32_t imageMemoryBarrierCount,
+                                 const VkImageMemoryBarrier* pImageMemoryBarriers) {
+        for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
+            sEvents.push_back({
+                .kind = RecordedEvent::Kind::ImageBarrier,
+                .image = pImageMemoryBarriers[i].image,
+                .oldLayout = pImageMemoryBarriers[i].oldLayout,
+                .newLayout = pImageMemoryBarriers[i].newLayout,
+            });
+        }
+    };
+    vk.vkCmdPipelineBarrier2 = [](VkCommandBuffer, const VkDependencyInfo* pDependencyInfo) {
+        for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+            sEvents.push_back({
+                .kind = RecordedEvent::Kind::ImageBarrier,
+                .image = pDependencyInfo->pImageMemoryBarriers[i].image,
+                .oldLayout = pDependencyInfo->pImageMemoryBarriers[i].oldLayout,
+                .newLayout = pDependencyInfo->pImageMemoryBarriers[i].newLayout,
+            });
+        }
+    };
+    vk.vkCmdCopyImage = [](VkCommandBuffer, VkImage srcImage, VkImageLayout, VkImage dstImage,
+                           VkImageLayout, uint32_t, const VkImageCopy*) {
+        sEvents.push_back({
+            .kind = RecordedEvent::Kind::CopyImage,
+            .copySrc = srcImage,
+            .copyDst = dstImage,
+        });
+    };
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xf001'0000ULL);
+    VkCommandBuffer unboxedCmdBuf = reinterpret_cast<VkCommandBuffer>(0xf002'0000ULL);
+    VkImage optimalImage = reinterpret_cast<VkImage>(0xf003'0000ULL);
+    VkImage linearImage = reinterpret_cast<VkImage>(0xf004'0000ULL);
+    VkDeviceMemory linearMem = reinterpret_cast<VkDeviceMemory>(0xf005'0000ULL);
+    VkDeviceMemory optimalMem = reinterpret_cast<VkDeviceMemory>(0xf006'0000ULL);
+
+    Boxed<VkCommandBuffer> boxedCmdBuf = new_boxed_VkCommandBuffer(unboxedCmdBuf, &vk);
+    struct CmdBufCleanup {
+        Boxed<VkCommandBuffer> handle;
+        ~CmdBufCleanup() { delete_VkCommandBuffer(handle); }
+    } cleanup{boxedCmdBuf};
+
+    auto runBarrier = [&](bool useSync2) {
+        if (useSync2) {
+            VkImageMemoryBarrier2 barrier2 = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .pNext = nullptr,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = optimalImage,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            peer.cmdPipelineBarrier2ForTest(boxedCmdBuf, &barrier2);
+        } else {
+            VkImageMemoryBarrier barrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = optimalImage,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            peer.cmdPipelineBarrierForTest(boxedCmdBuf, &barrier);
+        }
+    };
+
+    for (const bool useSync2 : {false, true}) {
+        SCOPED_TRACE(useSync2 ? "vkCmdPipelineBarrier2" : "vkCmdPipelineBarrier");
+
+        // When optimalImage has NOT been rendered to in this command buffer, transitioning from
+        // UNDEFINED to SHADER_READ_ONLY_OPTIMAL acquires from linearImage -> optimalImage and
+        // keeps oldLayout = VK_IMAGE_LAYOUT_UNDEFINED on the initial host barrier.
+        sEvents.clear();
+        peer.setupShadowImageBarrierScenarioForTest(unboxedDevice, unboxedCmdBuf, optimalImage,
+                                                    linearImage, linearMem, optimalMem,
+                                                    /*markRenderedInCmdBuffer=*/false);
+        runBarrier(useSync2);
+        ASSERT_GE(sEvents.size(), 4u);
+        EXPECT_EQ(RecordedEvent::Kind::ImageBarrier, sEvents[0].kind);
+        EXPECT_EQ(optimalImage, sEvents[0].image);
+        EXPECT_EQ(VK_IMAGE_LAYOUT_UNDEFINED, sEvents[0].oldLayout);
+        EXPECT_EQ(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, sEvents[0].newLayout);
+
+        auto copyIt = std::find_if(sEvents.begin(), sEvents.end(), [](const RecordedEvent& e) {
+            return e.kind == RecordedEvent::Kind::CopyImage;
+        });
+        ASSERT_NE(sEvents.end(), copyIt);
+        EXPECT_EQ(linearImage, copyIt->copySrc);
+        EXPECT_EQ(optimalImage, copyIt->copyDst);
+
+        // When optimalImage HAS been rendered to in this command buffer, transitioning to
+        // SHADER_READ_ONLY_OPTIMAL with guest oldLayout = UNDEFINED must:
+        // 1. Rewrite the initial host barrier's oldLayout to the pre-barrier host layout (not
+        //    VK_IMAGE_LAYOUT_UNDEFINED, which would let the host driver discard optimalImage
+        //    before the release copy).
+        // 2. Release optimalImage -> linearImage rather than acquiring linearImage ->
+        //    optimalImage.
+        for (const VkImageLayout preBarrierLayout :
+             {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL}) {
+            SCOPED_TRACE(preBarrierLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                             ? "pre_layout_color_attachment"
+                             : "pre_layout_general");
+            sEvents.clear();
+            peer.setupShadowImageBarrierScenarioForTest(unboxedDevice, unboxedCmdBuf, optimalImage,
+                                                        linearImage, linearMem, optimalMem,
+                                                        /*markRenderedInCmdBuffer=*/true,
+                                                        preBarrierLayout);
+            runBarrier(useSync2);
+            ASSERT_GE(sEvents.size(), 4u);
+            EXPECT_EQ(RecordedEvent::Kind::ImageBarrier, sEvents[0].kind);
+            EXPECT_EQ(optimalImage, sEvents[0].image);
+            EXPECT_EQ(preBarrierLayout, sEvents[0].oldLayout);
+            EXPECT_EQ(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, sEvents[0].newLayout);
+
+            copyIt = std::find_if(sEvents.begin(), sEvents.end(), [](const RecordedEvent& e) {
+                return e.kind == RecordedEvent::Kind::CopyImage;
+            });
+            ASSERT_NE(sEvents.end(), copyIt);
+            EXPECT_GT(copyIt, sEvents.begin());
+            EXPECT_EQ(optimalImage, copyIt->copySrc);
+            EXPECT_EQ(linearImage, copyIt->copyDst);
+            EXPECT_FALSE(peer.isImageMarkedRenderedInCmdBuffer(unboxedCmdBuf, optimalImage));
+        }
+    }
+}
+
+std::vector<uint8_t> makeBindImageMemoryPacket(bool withSeqno, uint64_t boxedDevice,
+                                               uint64_t boxedImage, uint64_t boxedMemory,
+                                               uint64_t memoryOffset, uint32_t seqno = 42) {
+    const uint32_t opcode = OP_vkBindImageMemory;
+    const uint32_t packetLen = static_cast<uint32_t>(
+        2 * sizeof(uint32_t) + (withSeqno ? sizeof(uint32_t) : 0) + 4 * sizeof(uint64_t));
+    std::vector<uint8_t> packet(packetLen);
+    size_t offset = 0;
+    auto append = [&](const auto& val) {
+        std::memcpy(packet.data() + offset, &val, sizeof(val));
+        offset += sizeof(val);
+    };
+    append(opcode);
+    append(packetLen);
+    if (withSeqno) {
+        append(seqno);
+    }
+    append(boxedDevice);
+    append(boxedImage);
+    append(boxedMemory);
+    append(memoryOffset);
+    EXPECT_EQ(packetLen, offset);
+    return packet;
+}
+
+TEST(VkDecoderGlobalStateShadowImageBarrierTest,
+     BindImageMemoryPacketRecordsBoxedImageDependencyWhenUnboxedImageReplaced) {
+    for (const bool withSeqno : {false, true}) {
+        SCOPED_TRACE(withSeqno ? "with_seqno" : "without_seqno");
+        VkReconstruction reconstruction;
+        const uint8_t dummyPacket = 1;
+
+        const uint64_t boxedDevice =
+            BoxedHandleManager::Store::EM::makeHandle(1, /*generation=*/1, Tag_VkDevice);
+        const uint64_t boxedImage =
+            BoxedHandleManager::Store::EM::makeHandle(2, /*generation=*/1, Tag_VkImage);
+        const uint64_t boxedMemory =
+            BoxedHandleManager::Store::EM::makeHandle(3, /*generation=*/1, Tag_VkDeviceMemory);
+        const uint64_t bindHandle =
+            BoxedHandleManager::Store::EM::makeHandle(4, /*generation=*/1, Tag_VkBindMemory);
+
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &boxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &boxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+
+        const std::vector<uint8_t> packet =
+            makeBindImageMemoryPacket(withSeqno, boxedDevice, boxedImage, boxedMemory,
+                                      /*memoryOffset=*/0);
+
+        // Simulate VkDecoderSnapshot::vkBindImageMemory when the old unboxed VkImage was replaced
+        // during on_vkBindImageMemory (so unboxed_to_boxed_non_dispatchable_VkImage returns 0).
+        const auto bindImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+        reconstruction.setApiTrace(bindImageCall, packet.data(), packet.size());
+        reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+        reconstruction.addHandleDependency(&bindHandle, 1, /*unboxed_to_boxed(oldImage)=*/0);
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+        EXPECT_TRUE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+        reconstruction.removeHandles(&boxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+
+        // Also verify the Tag_VkDeviceMemory parent dependency is still recorded when the
+        // authoritative boxedImage is extracted from the OP_vkBindImageMemory packet.
+        const uint64_t boxedImage2 =
+            BoxedHandleManager::Store::EM::makeHandle(5, /*generation=*/1, Tag_VkImage);
+        const uint64_t bindHandle2 =
+            BoxedHandleManager::Store::EM::makeHandle(6, /*generation=*/1, Tag_VkBindMemory);
+
+        const auto createImageCall2 = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage2, 1);
+        reconstruction.setApiTrace(createImageCall2, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage2, 1, createImageCall2,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall2, &boxedImage2, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall2);
+
+        const std::vector<uint8_t> packet2 =
+            makeBindImageMemoryPacket(withSeqno, boxedDevice, boxedImage2, boxedMemory,
+                                      /*memoryOffset=*/0);
+        const auto bindImageCall2 = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle2, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle2, 1, bindImageCall2,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall2, &bindHandle2, 1);
+        reconstruction.setApiTrace(bindImageCall2, packet2.data(), packet2.size());
+        reconstruction.addHandleDependency(&bindHandle2, 1, boxedMemory);
+        reconstruction.addHandleDependency(&bindHandle2, 1, /*unboxed_to_boxed(oldImage)=*/0);
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall2);
+
+        EXPECT_TRUE(reconstruction.hasApiCall(createImageCall2));
+        EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall2));
+
+        reconstruction.removeHandles(&boxedMemory, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(allocMemCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall2));
+        EXPECT_TRUE(reconstruction.hasApiCall(createImageCall2));
+    }
+}
+
+TEST(VkDecoderGlobalStateShadowImageBarrierTest,
+     BindImageMemoryPacketIgnoresReusedStaleUnboxedImageHandle) {
+    for (const bool withSeqno : {false, true}) {
+        SCOPED_TRACE(withSeqno ? "with_seqno" : "without_seqno");
+        VkReconstruction reconstruction;
+        const uint8_t dummyPacket = 1;
+
+        const uint64_t boxedDevice =
+            BoxedHandleManager::Store::EM::makeHandle(1, /*generation=*/1, Tag_VkDevice);
+        const uint64_t bindHandle =
+            BoxedHandleManager::Store::EM::makeHandle(2, /*generation=*/1, Tag_VkBindMemory);
+        const VkDeviceMemory unboxedMemory = reinterpret_cast<VkDeviceMemory>(0xf101'0000ULL);
+        const VkImage originalUnboxedImage = reinterpret_cast<VkImage>(0xf102'0000ULL);
+        const VkImage replacementUnboxedImage = reinterpret_cast<VkImage>(0xf103'0000ULL);
+
+        const Boxed<VkDeviceMemory> boxedMemory =
+            new_boxed_non_dispatchable_VkDeviceMemory(unboxedMemory);
+        const Boxed<VkImage> boxedImage = new_boxed_non_dispatchable_VkImage(originalUnboxedImage);
+        Boxed<VkImage> unrelatedBoxedImage;
+        struct Cleanup {
+            Boxed<VkDeviceMemory> memory;
+            Boxed<VkImage> image;
+            Boxed<VkImage>* unrelatedImage;
+            ~Cleanup() {
+                if (*unrelatedImage) {
+                    delete_VkImage(*unrelatedImage);
+                }
+                if (image) {
+                    delete_VkImage(image);
+                }
+                if (memory) {
+                    delete_VkDeviceMemory(memory);
+                }
+            }
+        } cleanup{boxedMemory, boxedImage, &unrelatedBoxedImage};
+
+        const uint64_t rawBoxedMemory = boxedMemory.toRaw();
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&rawBoxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&rawBoxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &rawBoxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+
+        const uint64_t rawBoxedImage = boxedImage.toRaw();
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&rawBoxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&rawBoxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &rawBoxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        // Simulate performShadowImageBindLocked replacing originalUnboxedImage with
+        // replacementUnboxedImage, followed by another thread's vkCreateImage receiving the
+        // destroyed originalUnboxedImage handle before VkDecoderSnapshot::vkBindImageMemory runs.
+        set_boxed_non_dispatchable_VkImage(boxedImage, replacementUnboxedImage);
+        unrelatedBoxedImage = new_boxed_non_dispatchable_VkImage(originalUnboxedImage);
+        ASSERT_EQ(unrelatedBoxedImage,
+                  unboxed_to_boxed_non_dispatchable_VkImage(originalUnboxedImage));
+
+        const uint64_t rawUnrelatedBoxedImage = unrelatedBoxedImage.toRaw();
+        const auto createUnrelatedImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&rawUnrelatedBoxedImage, 1);
+        reconstruction.setApiTrace(createUnrelatedImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&rawUnrelatedBoxedImage, 1, createUnrelatedImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createUnrelatedImageCall, &rawUnrelatedBoxedImage,
+                                               1);
+        reconstruction.destroyApiCallInfoIfUnused(createUnrelatedImageCall);
+
+        const std::vector<uint8_t> packet = makeBindImageMemoryPacket(
+            withSeqno, boxedDevice, rawBoxedImage, rawBoxedMemory, /*memoryOffset=*/0);
+
+        // Mirror VkDecoderSnapshot::Impl::vkBindImageMemory's exact call sequence with the stale
+        // originalUnboxedImage handle.
+        const auto bindImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+        reconstruction.setApiTrace(bindImageCall, packet.data(), packet.size());
+        reconstruction.addHandleDependency(
+            &bindHandle, 1,
+            unboxed_to_boxed_non_dispatchable_VkDeviceMemory(unboxedMemory).toRaw());
+        reconstruction.addHandleDependency(
+            &bindHandle, 1,
+            unboxed_to_boxed_non_dispatchable_VkImage(originalUnboxedImage).toRaw());
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+        EXPECT_TRUE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(createUnrelatedImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+        // Destroying the unrelated image that reused originalUnboxedImage must NOT drop
+        // boxedImage's bind call.
+        reconstruction.removeHandles(&rawUnrelatedBoxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createUnrelatedImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+        // Destroying boxedImage itself must reclaim both createImageCall and bindImageCall.
+        reconstruction.removeHandles(&rawBoxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+    }
+}
+
+TEST(VkDecoderGlobalStateShadowImageBarrierTest,
+     BindImageMemoryPacketValidatesLiveImageNodeAndHandlesTrailingBytes) {
+    const uint8_t dummyPacket = 1;
+    const uint64_t boxedDevice =
+        BoxedHandleManager::Store::EM::makeHandle(1, /*generation=*/1, Tag_VkDevice);
+    const uint64_t boxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(2, /*generation=*/1, Tag_VkImage);
+    const uint64_t unknownBoxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(99, /*generation=*/1, Tag_VkImage);
+    const uint64_t boxedMemory =
+        BoxedHandleManager::Store::EM::makeHandle(3, /*generation=*/1, Tag_VkDeviceMemory);
+    const uint64_t bindHandle =
+        BoxedHandleManager::Store::EM::makeHandle(4, /*generation=*/1, Tag_VkBindMemory);
+
+    // 1. Padded OP_vkBindImageMemory packets (both 40-byte no-seqno + 4 trailing bytes = 44 bytes
+    // and 44-byte with-seqno + 4 trailing bytes = 48 bytes) must resolve boxedImage from the
+    // forward header offset rather than reading trailing-shifted bytes or rejecting trailing data.
+    for (const bool withSeqno : {false, true}) {
+        SCOPED_TRACE(withSeqno ? "padded_with_seqno" : "padded_without_seqno");
+        VkReconstruction reconstruction;
+
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &boxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &boxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+
+        std::vector<uint8_t> paddedPacket = makeBindImageMemoryPacket(
+            withSeqno, boxedDevice, boxedImage, boxedMemory, /*memoryOffset=*/0);
+        paddedPacket.resize(paddedPacket.size() + sizeof(uint32_t), 0);
+        const uint32_t paddedLen = static_cast<uint32_t>(paddedPacket.size());
+        std::memcpy(paddedPacket.data() + sizeof(uint32_t), &paddedLen, sizeof(paddedLen));
+
+        const auto bindImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+        reconstruction.setApiTrace(bindImageCall, paddedPacket.data(), paddedPacket.size());
+        reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+        reconstruction.addHandleDependency(&bindHandle, 1, /*unboxed_to_boxed(oldImage)=*/0);
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+        reconstruction.removeHandles(&boxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+    }
+
+    // 2. If the packet carries an unknown/non-live image handle, setApiTrace must NOT arm
+    // mAuthoritativeBindImageHandle to suppress a valid Tag_VkImage dependency passed afterward.
+    {
+        VkReconstruction reconstruction;
+
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &boxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &boxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+
+        const std::vector<uint8_t> unknownImgPacket = makeBindImageMemoryPacket(
+            /*withSeqno=*/true, boxedDevice, unknownBoxedImage, boxedMemory, /*memoryOffset=*/0);
+
+        const auto bindImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+        reconstruction.setApiTrace(bindImageCall, unknownImgPacket.data(), unknownImgPacket.size());
+        reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+        reconstruction.addHandleDependency(&bindHandle, 1, boxedImage);
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+        reconstruction.removeHandles(&boxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+    }
+}
+
+TEST(VkDecoderGlobalStateShadowImageBarrierTest,
+     BindImageMemoryPacketUsesGlobalStateFeatureFlagWhenInitialized) {
+    const uint8_t dummyPacket = 1;
+    const uint64_t boxedDevice =
+        BoxedHandleManager::Store::EM::makeHandle(1, /*generation=*/1, Tag_VkDevice);
+    const uint64_t boxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(2, /*generation=*/1, Tag_VkImage);
+    const uint64_t fallbackBoxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(5, /*generation=*/1, Tag_VkImage);
+    const uint64_t unknownBoxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(99, /*generation=*/1, Tag_VkImage);
+    const uint64_t boxedMemory =
+        BoxedHandleManager::Store::EM::makeHandle(3, /*generation=*/1, Tag_VkDeviceMemory);
+    const uint64_t bindHandle =
+        BoxedHandleManager::Store::EM::makeHandle(4, /*generation=*/1, Tag_VkBindMemory);
+
+    auto seedBaseHandles = [&](VkReconstruction& reconstruction) {
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &boxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        const auto createFallbackImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&fallbackBoxedImage, 1);
+        reconstruction.setApiTrace(createFallbackImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&fallbackBoxedImage, 1, createFallbackImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createFallbackImageCall, &fallbackBoxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createFallbackImageCall);
+
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &boxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+        return createImageCall;
+    };
+
+    for (const bool queueSubmitWithCommands : {false, true}) {
+        SCOPED_TRACE(queueSubmitWithCommands ? "queue_submit_with_commands_enabled"
+                                             : "queue_submit_with_commands_disabled");
+        VkDecoderGlobalStateTestPeer::ScopedGlobalState scopedGlobal(queueSubmitWithCommands);
+        ASSERT_NE(nullptr, VkDecoderGlobalState::tryGet());
+        ASSERT_EQ(
+            queueSubmitWithCommands,
+            VkDecoderGlobalState::tryGet()->getFeatures().VulkanQueueSubmitWithCommands.enabled());
+
+        // 1. Matching packet layout (including trailing bytes) resolves boxedImage via tryGet() and
+        // arms mAuthoritativeBindImageHandle to ignore any subsequent Tag_VkImage parent.
+        for (const bool withTrailingBytes : {false, true}) {
+            VkReconstruction reconstruction;
+            const auto createImageCall = seedBaseHandles(reconstruction);
+
+            std::vector<uint8_t> packet = makeBindImageMemoryPacket(
+                /*withSeqno=*/queueSubmitWithCommands, boxedDevice, boxedImage, boxedMemory,
+                /*memoryOffset=*/0);
+            if (withTrailingBytes) {
+                packet.resize(packet.size() + sizeof(uint32_t), 0);
+                const uint32_t paddedLen = static_cast<uint32_t>(packet.size());
+                std::memcpy(packet.data() + sizeof(uint32_t), &paddedLen, sizeof(paddedLen));
+            }
+
+            const auto bindImageCall = reconstruction.createApiCallInfo();
+            reconstruction.addHandles(&bindHandle, 1);
+            reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                               VkReconstruction::CREATED);
+            reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+            reconstruction.setApiTrace(bindImageCall, packet.data(), packet.size());
+            reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+            // Must be ignored because setApiTrace recorded boxedImage authoritatively.
+            reconstruction.addHandleDependency(&bindHandle, 1, fallbackBoxedImage);
+            reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+            reconstruction.removeHandles(&fallbackBoxedImage, 1, true);
+            EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+            reconstruction.removeHandles(&boxedImage, 1, true);
+            EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+            EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        }
+
+        // 2. Opposite seqno layout packet is rejected on the tryGet() != nullptr path (unlike the
+        // standalone fallback), and does NOT arm mAuthoritativeBindImageHandle.
+        {
+            VkReconstruction reconstruction;
+            seedBaseHandles(reconstruction);
+
+            const std::vector<uint8_t> mismatchedPacket = makeBindImageMemoryPacket(
+                /*withSeqno=*/!queueSubmitWithCommands, boxedDevice, boxedImage, boxedMemory,
+                /*memoryOffset=*/0);
+
+            const auto bindImageCall = reconstruction.createApiCallInfo();
+            reconstruction.addHandles(&bindHandle, 1);
+            reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                               VkReconstruction::CREATED);
+            reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+            reconstruction.setApiTrace(bindImageCall, mismatchedPacket.data(),
+                                       mismatchedPacket.size());
+            reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+            reconstruction.addHandleDependency(&bindHandle, 1, fallbackBoxedImage);
+            reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+            // Removing boxedImage must NOT reclaim bindImageCall because mismatchedPacket was
+            // rejected; removing fallbackBoxedImage MUST reclaim bindImageCall.
+            reconstruction.removeHandles(&boxedImage, 1, true);
+            EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+            reconstruction.removeHandles(&fallbackBoxedImage, 1, true);
+            EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        }
+
+        // 3. Unknown/non-live Tag_VkImage node on the tryGet() != nullptr path is rejected and
+        // does NOT arm mAuthoritativeBindImageHandle.
+        {
+            VkReconstruction reconstruction;
+            seedBaseHandles(reconstruction);
+
+            const std::vector<uint8_t> unknownImgPacket = makeBindImageMemoryPacket(
+                /*withSeqno=*/queueSubmitWithCommands, boxedDevice, unknownBoxedImage, boxedMemory,
+                /*memoryOffset=*/0);
+
+            const auto bindImageCall = reconstruction.createApiCallInfo();
+            reconstruction.addHandles(&bindHandle, 1);
+            reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                               VkReconstruction::CREATED);
+            reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+            reconstruction.setApiTrace(bindImageCall, unknownImgPacket.data(),
+                                       unknownImgPacket.size());
+            reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+            reconstruction.addHandleDependency(&bindHandle, 1, fallbackBoxedImage);
+            reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+            reconstruction.removeHandles(&fallbackBoxedImage, 1, true);
+            EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        }
+
+        // 4. Truncated payload length (< headerBytes + kBindImageMemoryPayloadBytes, even with a
+        // live boxedImage at headerBytes + sizeof(uint64_t)) is rejected and does NOT arm
+        // mAuthoritativeBindImageHandle.
+        {
+            VkReconstruction reconstruction;
+            seedBaseHandles(reconstruction);
+
+            std::vector<uint8_t> truncatedPacket = makeBindImageMemoryPacket(
+                /*withSeqno=*/queueSubmitWithCommands, boxedDevice, boxedImage, boxedMemory,
+                /*memoryOffset=*/0);
+            truncatedPacket.resize(truncatedPacket.size() - sizeof(uint32_t));
+            const uint32_t truncatedLen = static_cast<uint32_t>(truncatedPacket.size());
+            std::memcpy(truncatedPacket.data() + sizeof(uint32_t), &truncatedLen,
+                        sizeof(truncatedLen));
+
+            const auto bindImageCall = reconstruction.createApiCallInfo();
+            reconstruction.addHandles(&bindHandle, 1);
+            reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                               VkReconstruction::CREATED);
+            reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+            reconstruction.setApiTrace(bindImageCall, truncatedPacket.data(),
+                                       truncatedPacket.size());
+            reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+            reconstruction.addHandleDependency(&bindHandle, 1, fallbackBoxedImage);
+            reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+            reconstruction.removeHandles(&boxedImage, 1, true);
+            EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+            reconstruction.removeHandles(&fallbackBoxedImage, 1, true);
+            EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        }
+    }
+    EXPECT_EQ(nullptr, VkDecoderGlobalState::tryGet());
 }
 
 }  // namespace
