@@ -1090,6 +1090,9 @@ class VkDecoderGlobalState {
 
     // Fence waits
     VkResult waitForFence(Boxed<VkFence> boxed_fence, uint64_t timeout);
+    VkResult waitForFence(Boxed<VkDevice> boxed_device, Boxed<VkFence> boxed_fence,
+                          uint64_t timeout);
+    void cleanupContextExportedSemaphoreSyncs(uint32_t contextId);
 
     // Wait for present (vkQueueSignalReleaseImageANDROID). This explicitly
     // requires the image to be presented again versus how many times it's been

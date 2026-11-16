@@ -284,7 +284,7 @@ void SyncThread::triggerWaitVk(vk::Boxed<VkFence> vkFence, uint64_t timeline) {
        << " timeline=0x" << std::hex << timeline;
     sendAsync(
         [vkFence, timeline](WorkerId) {
-            doSyncWaitVk(vkFence, [timeline] {
+            doSyncWaitVk(vk::Boxed<VkDevice>{}, vkFence, [timeline] {
                 DPRINT("vk wait done, use goldfish sync timeline inc");
                 gfxstream_sync_timeline_inc(timeline, kTimelineInterval);
             });
@@ -292,12 +292,15 @@ void SyncThread::triggerWaitVk(vk::Boxed<VkFence> vkFence, uint64_t timeline) {
         ss.str());
 }
 
-void SyncThread::triggerWaitVkWithCompletionCallback(vk::Boxed<VkFence> vkFence,
+void SyncThread::triggerWaitVkWithCompletionCallback(vk::Boxed<VkDevice> vkDevice,
+                                                     vk::Boxed<VkFence> vkFence,
                                                      FenceCompletionCallback cb) {
     std::stringstream ss;
-    ss << "triggerWaitVkWithCompletionCallback vkFence=0x" << std::hex
+    ss << "triggerWaitVkWithCompletionCallback vkDevice=0x" << std::hex
+       << reinterpret_cast<uintptr_t>(vkDevice.value()) << " vkFence=0x" << std::hex
        << reinterpret_cast<uintptr_t>(vkFence.value());
-    sendAsync([vkFence, cb = std::move(cb)](WorkerId) { doSyncWaitVk(vkFence, std::move(cb)); },
+    sendAsync([vkDevice, vkFence,
+               cb = std::move(cb)](WorkerId) { doSyncWaitVk(vkDevice, vkFence, std::move(cb)); },
               ss.str());
 }
 
@@ -433,11 +436,12 @@ void SyncThread::doSyncThreadCmd(Command&& command, WorkerId workerId) {
     command.mTask(workerId);
 }
 
-int SyncThread::doSyncWaitVk(vk::Boxed<VkFence> vkFence, std::function<void()> onComplete) {
+int SyncThread::doSyncWaitVk(vk::Boxed<VkDevice> vkDevice, vk::Boxed<VkFence> vkFence,
+                             std::function<void()> onComplete) {
     DPRINT("enter");
 
     auto decoder = vk::VkDecoderGlobalState::get();
-    auto result = decoder->waitForFence(vkFence, kDefaultTimeoutNsecs);
+    auto result = decoder->waitForFence(vkDevice, vkFence, kDefaultTimeoutNsecs);
     if (result == VK_TIMEOUT) {
         DPRINT("SYNC_WAIT_VK timeout: vkFence=%p", vkFence.value());
     } else if (result != VK_SUCCESS) {
