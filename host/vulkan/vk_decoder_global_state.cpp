@@ -423,7 +423,9 @@ class VkDecoderGlobalState::Impl {
 
     bool vkCleanupEnabled() const { return mVkCleanupEnabled; }
 
-    const gfxstream::host::FeatureSet& getFeatures() const { return m_vkEmulation->getFeatures(); }
+    const gfxstream::host::FeatureSet& getFeatures() const {
+        return m_vkEmulation ? m_vkEmulation->getFeatures() : mTestFeatures;
+    }
 
     void loadEvents(gfxstream::Stream* stream) REQUIRES(mMutex) {
         const uint32_t sz = stream->getBe32();
@@ -13375,6 +13377,7 @@ class VkDecoderGlobalState::Impl {
 
     VulkanDispatch* m_vk;
     VkEmulation* m_vkEmulation;
+    gfxstream::host::FeatureSet mTestFeatures{};
     VkMemoryAllocationHelper mMemoryAllocationHelper;
     gfxstream::host::RenderDocWithMultipleVkInstances* mRenderDocWithMultipleVkInstances = nullptr;
     bool mSnapshotsEnabled = false;
@@ -13619,7 +13622,8 @@ class VkDecoderGlobalState::Impl {
 };
 
 VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
-    : mImpl(new VkDecoderGlobalState::Impl(emulation)) {}
+    : mImpl(emulation ? new VkDecoderGlobalState::Impl(emulation)
+                      : new VkDecoderGlobalState::Impl()) {}
 
 VkDecoderGlobalState::~VkDecoderGlobalState() = default;
 

@@ -18,6 +18,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <ctime>
+#include <future>
 #include <thread>
 
 #include "gfxstream/testing/TestUtils.h"
@@ -33,7 +35,15 @@ struct CommandBufferCleanupProbe {
 };
 
 struct VkDecoderGlobalStateTestPeer {
-    VkDecoderGlobalState::Impl impl;
+    VkDecoderGlobalState state{nullptr};
+    VkDecoderGlobalState::Impl& impl = *state.mImpl;
+    VkDecoderGlobalState* prevGlobalState = nullptr;
+
+    VkDecoderGlobalStateTestPeer() : prevGlobalState(sGlobalDecoderState) {
+        sGlobalDecoderState = &state;
+    }
+
+    ~VkDecoderGlobalStateTestPeer() { sGlobalDecoderState = prevGlobalState; }
 
     void registerDescriptorPool(VkDescriptorPool pool, std::vector<uint64_t> poolIds = {}) {
         std::lock_guard<std::mutex> lock(impl.mMutex);
@@ -375,6 +385,10 @@ struct VkDecoderGlobalStateTestPeer {
         return it != map.end() &&
                it->second.writeType == DescriptorSetInfo::DescriptorWriteType::ImageInfo &&
                it->second.imageInfo.imageView == expectedView;
+    }
+
+    void setVulkanQueueSubmitWithCommands(bool enabled) {
+        impl.mTestFeatures.VulkanQueueSubmitWithCommands.setEnabled(enabled);
     }
 };
 
@@ -1357,6 +1371,76 @@ TEST(VkDecoderGlobalStateBindlessDescriptorTest,
     delete_VkDevice(boxedDevice);
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
 }
+
+TEST(VkDecoderSeqnoBackoffTest, WaitsWithSleepBackoffAndResumesWhenSeqnoAdvances) {
+    VkDecoderGlobalStateTestPeer peer;
+    peer.setVulkanQueueSubmitWithCommands(true);
+
+    auto resources = ProcessResources::create();
+    ASSERT_NE(nullptr, resources);
+    std::atomic<uint32_t>* seqnoPtr = resources->getSequenceNumberPtr();
+    ASSERT_NE(nullptr, seqnoPtr);
+    EXPECT_EQ(0u, seqnoPtr->load());
+
+    // Build a 20-byte OP_vkTraceAsyncGOOGLE packet with seqno = 2 (waiting for seqno 1).
+    std::vector<uint8_t> packet(20, 0);
+    const uint32_t opcode = OP_vkTraceAsyncGOOGLE;
+    const uint32_t packetLen = 20;
+    const uint32_t seqno = 2;
+    const uint64_t traceId = 77;
+    std::memcpy(packet.data(), &opcode, sizeof(opcode));
+    std::memcpy(packet.data() + 4, &packetLen, sizeof(packetLen));
+    std::memcpy(packet.data() + 8, &seqno, sizeof(seqno));
+    std::memcpy(packet.data() + 12, &traceId, sizeof(traceId));
+
+    std::atomic<bool> shouldExit{false};
+    std::atomic<uint64_t> threadCpuTimeUs{0};
+    std::promise<void> enteredDecode;
+    auto enteredFuture = enteredDecode.get_future();
+
+    auto decodeFuture = std::async(std::launch::async, [&]() -> size_t {
+        VkDecoder decoder;
+        TrivialStream trivialStream;
+        GfxApiLogger logger;
+        VkDecoderContext context = {
+            .processName = "seqno-backoff-test",
+            .gfxApiLogger = &logger,
+            .shouldExit = &shouldExit,
+        };
+        enteredDecode.set_value();
+        const size_t consumed =
+            decoder.decode(packet.data(), packet.size(), &trivialStream, resources.get(), context);
+#if defined(__linux__)
+        struct timespec ts = {};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+            threadCpuTimeUs.store(static_cast<uint64_t>(ts.tv_sec) * 1'000'000ULL +
+                                  static_cast<uint64_t>(ts.tv_nsec) / 1000ULL);
+        }
+#endif
+        return consumed;
+    });
+    struct ExitGuard {
+        std::atomic<bool>& flag;
+        ~ExitGuard() { flag.store(true, std::memory_order_relaxed); }
+    } exitGuard{shouldExit};
+
+    ASSERT_EQ(std::future_status::ready, enteredFuture.wait_for(std::chrono::milliseconds(200)));
+    // Hold seqno at 0 for 30ms so the decoder enters its backoff loop.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(0u, seqnoPtr->load());
+
+    // Advance seqno to 1; decoder should wake up promptly, process seqno 2, and advance seqno to 2.
+    seqnoPtr->store(1, std::memory_order_seq_cst);
+    ASSERT_EQ(std::future_status::ready, decodeFuture.wait_for(std::chrono::milliseconds(500)));
+    EXPECT_EQ(packet.size(), decodeFuture.get());
+    EXPECT_EQ(2u, seqnoPtr->load());
+#if defined(__linux__)
+    // With a 100 us sleep backoff after 1000 spins, 30ms of waiting should consume well under
+    // 10ms of thread CPU time (whereas an unbounded sched_yield loop burns ~30ms of CPU time).
+    EXPECT_LT(threadCpuTimeUs.load(), 10'000ULL);
+#endif
+}
+
 
 }  // namespace
 }  // namespace vk
