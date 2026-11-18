@@ -416,6 +416,17 @@ struct VkDecoderGlobalStateTestPeer {
             std::make_unique<ExternalFencePool<VulkanDispatch>>(vk, unboxedDevice);
     }
 
+    void registerFence(VkDevice unboxedDevice, VulkanDispatch* vk, VkFence fence,
+                       Boxed<VkFence> boxed) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        FenceInfo& info = impl.mFenceInfo[fence];
+        info.device = unboxedDevice;
+        info.vk = vk;
+        info.boxed = boxed;
+        info.external = false;
+        info.state = FenceInfo::State::kWaitable;
+    }
+
     void registerExternalFence(VkDevice unboxedDevice, VulkanDispatch* vk, VkFence fence,
                                Boxed<VkFence> boxed, uint32_t pendingExportWaits = 0,
                                bool recycleWhenExportWaitsDone = false) {
@@ -2297,6 +2308,163 @@ TEST(VkDecoderGlobalStateExportFenceRecycleTest, WaitForFenceRejectsUnboxedRawDe
     EXPECT_FALSE(peer.hasExportSemaphoreSync(unboxedDevice, kSyncId));
 
     peer.clearDeviceAndFenceInfo(unboxedDevice);
+    delete_VkDevice(boxedDevice);
+}
+
+TEST(VkDecoderAsyncResetsTest, DecodesReplyLessResetOpcodes) {
+    VkDecoderGlobalStateTestPeer peer;
+    peer.setVulkanQueueSubmitWithCommands(true);
+
+    static VkFence lastResetFence = VK_NULL_HANDLE;
+    static VkCommandPool lastResetCmdPool = VK_NULL_HANDLE;
+    static VkCommandPoolResetFlags lastResetCmdPoolFlags = 0;
+    static VkDescriptorPool lastResetDescPool = VK_NULL_HANDLE;
+    static VkDescriptorPoolResetFlags lastResetDescPoolFlags = 0;
+    static VkEvent lastResetEvent = VK_NULL_HANDLE;
+    lastResetFence = VK_NULL_HANDLE;
+    lastResetCmdPool = VK_NULL_HANDLE;
+    lastResetCmdPoolFlags = 0;
+    lastResetDescPool = VK_NULL_HANDLE;
+    lastResetDescPoolFlags = 0;
+    lastResetEvent = VK_NULL_HANDLE;
+
+    VulkanDispatch vk = {};
+    vk.vkResetFences = [](VkDevice, uint32_t count, const VkFence* pFences) -> VkResult {
+        if (count == 1) {
+            lastResetFence = pFences[0];
+        }
+        return VK_SUCCESS;
+    };
+    vk.vkResetCommandPool = [](VkDevice, VkCommandPool pool,
+                               VkCommandPoolResetFlags flags) -> VkResult {
+        lastResetCmdPool = pool;
+        lastResetCmdPoolFlags = flags;
+        return VK_SUCCESS;
+    };
+    vk.vkResetDescriptorPool = [](VkDevice, VkDescriptorPool pool,
+                                  VkDescriptorPoolResetFlags flags) -> VkResult {
+        lastResetDescPool = pool;
+        lastResetDescPoolFlags = flags;
+        return VK_SUCCESS;
+    };
+    vk.vkResetEvent = [](VkDevice, VkEvent event) -> VkResult {
+        lastResetEvent = event;
+        return VK_SUCCESS;
+    };
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x5200'0001ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &vk);
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &vk);
+    VkFence unboxedFence = reinterpret_cast<VkFence>(0x5200'0010ULL);
+    Boxed<VkFence> boxedFence = new_boxed_non_dispatchable_VkFence(unboxedFence);
+    peer.registerFence(unboxedDevice, &vk, unboxedFence, boxedFence);
+    VkCommandPool unboxedCmdPool = reinterpret_cast<VkCommandPool>(0x5200'0020ULL);
+    Boxed<VkCommandPool> boxedCmdPool = new_boxed_non_dispatchable_VkCommandPool(unboxedCmdPool);
+    VkDescriptorPool unboxedDescPool = reinterpret_cast<VkDescriptorPool>(0x5200'0030ULL);
+    Boxed<VkDescriptorPool> boxedDescPool =
+        new_boxed_non_dispatchable_VkDescriptorPool(unboxedDescPool);
+    VkEvent unboxedEvent = reinterpret_cast<VkEvent>(0x5200'0040ULL);
+    Boxed<VkEvent> boxedEvent = new_boxed_non_dispatchable_VkEvent(unboxedEvent);
+
+    auto resources = ProcessResources::create();
+    ASSERT_NE(nullptr, resources);
+    std::atomic<uint32_t>* seqnoPtr = resources->getSequenceNumberPtr();
+    ASSERT_NE(nullptr, seqnoPtr);
+
+    auto appendBytes = [](std::vector<uint8_t>& buf, const void* src, size_t n) {
+        const auto* bytes = static_cast<const uint8_t*>(src);
+        buf.insert(buf.end(), bytes, bytes + n);
+    };
+    auto appendVal = [&](std::vector<uint8_t>& buf, auto val) {
+        appendBytes(buf, &val, sizeof(val));
+    };
+
+    std::vector<uint8_t> streamBuf;
+    const uint64_t devRaw = boxedDevice.toRaw();
+
+    // 1. OP_vkResetFencesAsyncGOOGLE (seqno 1)
+    {
+        const uint32_t opcode = OP_vkResetFencesAsyncGOOGLE;
+        const uint32_t packetLen = 4 + 4 + 4 + 8 + 4 + 8;
+        const uint32_t seqno = 1;
+        const uint32_t fenceCount = 1;
+        const uint64_t fenceRaw = boxedFence.toRaw();
+        appendVal(streamBuf, opcode);
+        appendVal(streamBuf, packetLen);
+        appendVal(streamBuf, seqno);
+        appendVal(streamBuf, devRaw);
+        appendVal(streamBuf, fenceCount);
+        appendVal(streamBuf, fenceRaw);
+    }
+
+    // 2. OP_vkResetCommandPoolAsyncGOOGLE (seqno 2)
+    {
+        const uint32_t opcode = OP_vkResetCommandPoolAsyncGOOGLE;
+        const uint32_t packetLen = 4 + 4 + 4 + 8 + 8 + 4;
+        const uint32_t seqno = 2;
+        const uint64_t poolRaw = boxedCmdPool.toRaw();
+        const VkCommandPoolResetFlags flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
+        appendVal(streamBuf, opcode);
+        appendVal(streamBuf, packetLen);
+        appendVal(streamBuf, seqno);
+        appendVal(streamBuf, devRaw);
+        appendVal(streamBuf, poolRaw);
+        appendVal(streamBuf, flags);
+    }
+
+    // 3. OP_vkResetDescriptorPoolAsyncGOOGLE (seqno 3)
+    {
+        const uint32_t opcode = OP_vkResetDescriptorPoolAsyncGOOGLE;
+        const uint32_t packetLen = 4 + 4 + 4 + 8 + 8 + 4;
+        const uint32_t seqno = 3;
+        const uint64_t poolRaw = boxedDescPool.toRaw();
+        const VkDescriptorPoolResetFlags flags = 0;
+        appendVal(streamBuf, opcode);
+        appendVal(streamBuf, packetLen);
+        appendVal(streamBuf, seqno);
+        appendVal(streamBuf, devRaw);
+        appendVal(streamBuf, poolRaw);
+        appendVal(streamBuf, flags);
+    }
+
+    // 4. OP_vkResetEventAsyncGOOGLE (seqno 4)
+    {
+        const uint32_t opcode = OP_vkResetEventAsyncGOOGLE;
+        const uint32_t packetLen = 4 + 4 + 4 + 8 + 8;
+        const uint32_t seqno = 4;
+        const uint64_t eventRaw = boxedEvent.toRaw();
+        appendVal(streamBuf, opcode);
+        appendVal(streamBuf, packetLen);
+        appendVal(streamBuf, seqno);
+        appendVal(streamBuf, devRaw);
+        appendVal(streamBuf, eventRaw);
+    }
+
+    VkDecoder decoder;
+    TrivialStream trivialStream;
+    GfxApiLogger logger;
+    std::atomic<bool> shouldExit{false};
+    VkDecoderContext context = {
+        .processName = "async-resets-test",
+        .gfxApiLogger = &logger,
+        .shouldExit = &shouldExit,
+    };
+    const size_t consumed = decoder.decode(streamBuf.data(), streamBuf.size(), &trivialStream,
+                                           resources.get(), context);
+    EXPECT_EQ(streamBuf.size(), consumed);
+    EXPECT_EQ(4u, seqnoPtr->load());
+    EXPECT_EQ(unboxedFence, lastResetFence);
+    EXPECT_EQ(unboxedCmdPool, lastResetCmdPool);
+    EXPECT_EQ(VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT, lastResetCmdPoolFlags);
+    EXPECT_EQ(unboxedDescPool, lastResetDescPool);
+    EXPECT_EQ(0u, lastResetDescPoolFlags);
+    EXPECT_EQ(unboxedEvent, lastResetEvent);
+
+    peer.clearDeviceAndFenceInfo(unboxedDevice);
+    delete_VkEvent(boxedEvent);
+    delete_VkDescriptorPool(boxedDescPool);
+    delete_VkCommandPool(boxedCmdPool);
+    delete_VkFence(boxedFence);
     delete_VkDevice(boxedDevice);
 }
 
