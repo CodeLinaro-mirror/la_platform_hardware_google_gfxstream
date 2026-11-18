@@ -110,6 +110,16 @@ class ExternalFencePool {
         return fence;
     }
 
+    bool remove(VkFence fence) {
+        gfxstream::base::AutoLock lock(mLock);
+        auto it = std::find(mPool.begin(), mPool.end(), fence);
+        if (it == mPool.end()) {
+            return false;
+        }
+        mPool.erase(it);
+        return true;
+    }
+
     std::vector<VkFence> popAll() {
         gfxstream::base::AutoLock lock(mLock);
         std::vector<VkFence> popped = mPool;
@@ -220,6 +230,13 @@ struct ExternalFenceInfo {
     VkExternalFenceHandleTypeFlagBits supportedFenceHandleTypes;
 };
 
+struct AsyncDeviceWaitState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    uint32_t activeOps = 0;
+    bool closing = false;
+};
+
 struct DeviceInfo {
     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
     std::vector<std::string> enabledExtensionNames;
@@ -235,6 +252,7 @@ struct DeviceInfo {
     std::unique_ptr<ExternalFencePool<VulkanDispatch>> externalFencePool = nullptr;
     std::unique_ptr<GpuDecompressionPipelineManager> decompPipelines = nullptr;
     DeviceOpTrackerPtr deviceOpTracker = nullptr;
+    std::shared_ptr<AsyncDeviceWaitState> asyncWaitState = std::make_shared<AsyncDeviceWaitState>();
     std::optional<uint32_t> virtioGpuContextId;
     uint32_t maxImageDimension2D = 0;  // Physical device limit cached for efficient validation
 
@@ -496,17 +514,41 @@ struct FenceInfo {
     State state = State::kNotWaitable;
 
     bool external = false;
+    uint64_t generation = 0;
+    uint32_t pendingExportWaits = 0;
+    bool recycleWhenExportWaitsDone = false;
 
     // If this fence was used in an additional host operation that must be waited
     // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
     // the waitable that tracking that host operation.
     std::optional<DeviceOpWaitable> latestUse;
+};
 
-    // When registered by vkGetSemaphoreGOOGLE (for VirtioGpuNativeSync export),
-    // points to the signaling submission's underlying VkFence and holds a shared
-    // lifetime reference so DeviceOpTracker does not destroy it while SyncThread waits.
+struct ExportedSemaphoreSyncKey {
+    VkDevice device = VK_NULL_HANDLE;
+    uint64_t syncId = 0;
+
+    bool operator==(const ExportedSemaphoreSyncKey& other) const {
+        return device == other.device && syncId == other.syncId;
+    }
+
+    struct Hash {
+        size_t operator()(const ExportedSemaphoreSyncKey& k) const {
+            return std::hash<VkDevice>{}(k.device) ^
+                   (std::hash<uint64_t>{}(k.syncId) + 0x9e3779b97f4a7c15ULL +
+                    (std::hash<VkDevice>{}(k.device) << 6) +
+                    (std::hash<VkDevice>{}(k.device) >> 2));
+        }
+    };
+};
+
+struct ExportedSemaphoreSyncInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t contextId = 0;
+    VulkanDispatch* vk = nullptr;
     VkFence underlying = VK_NULL_HANDLE;
     std::shared_ptr<void> fenceLifetime;
+    bool tracksOrigFenceWait = false;
 };
 
 struct SemaphoreInfo {
@@ -519,6 +561,7 @@ struct SemaphoreInfo {
     // the waitable that tracking that host operation.
     std::optional<DeviceOpWaitable> latestUse;
     VkFence latestFence = VK_NULL_HANDLE;
+    uint64_t latestFenceGeneration = 0;
     std::weak_ptr<void> latestFenceLifetime;
 
     bool isSignaled{false};        // only valid for binary semaphore
@@ -781,6 +824,9 @@ struct InstanceObjects {
         std::unordered_map<VkSemaphore, SemaphoreInfo> semaphores;
         std::unordered_map<VkShaderModule, ShaderModuleInfo> shaderModules;
         std::unordered_map<VkSamplerYcbcrConversion, SamplerYcbcrConversionInfo> samplerYcbcrConversions;
+        std::unordered_map<ExportedSemaphoreSyncKey, ExportedSemaphoreSyncInfo,
+                           ExportedSemaphoreSyncKey::Hash>
+            exportedSemaphoreSyncs;
     };
     std::vector<DeviceObjects> devices;
 };

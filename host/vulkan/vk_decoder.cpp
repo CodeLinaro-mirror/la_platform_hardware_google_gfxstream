@@ -162,6 +162,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
             }
             if (seqnoPtr && !m_forSnapshotLoad) {
                 {
+                    uint32_t spinCount = 0;
                     while ((seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1)) {
                         if (shouldExit.load(std::memory_order_relaxed) ||
                             (processResources && processResources->isGuestProcessDead())) {
@@ -175,7 +176,12 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         _mm_pause();
 #elif (defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)))
                         __asm__ __volatile__("pause;");
+#elif (defined(__GNUC__) && defined(__aarch64__))
+                        __asm__ __volatile__("yield" ::: "memory");
 #endif
+                        if (++spinCount > 1000) {
+                            gfxstream::base::sleepToUs(gfxstream::base::getHighResTimeUs() + 100);
+                        }
                     }
                     m_prevSeqno = seqno;
                 }
@@ -4630,6 +4636,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
                 }
+                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkCreateComputePipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
                     vkCreateComputePipelines_VkResult_return = m_state->on_vkCreateComputePipelines(
@@ -4661,7 +4669,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
                 }
                 vkReadStream->clearPool();
-                if (m_queueSubmitWithCommandsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 break;
             }
@@ -5878,6 +5886,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         (unsigned long long)createInfoCount, (unsigned long long)pCreateInfos,
                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
                 }
+                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkCreateGraphicsPipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (CC_LIKELY(vk)) {
                     vkCreateGraphicsPipelines_VkResult_return =
@@ -5910,7 +5920,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         createInfoCount, pCreateInfos, pAllocator, pPipelines);
                 }
                 vkReadStream->clearPool();
-                if (m_queueSubmitWithCommandsEnabled)
+                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 break;
             }
@@ -20514,6 +20524,134 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (m_snapshotsEnabled) {
                     m_state->snapshot()->vkSetDebugMetadataAsyncGOOGLE(
                         &m_pool, snapshotApiCallHandle, packet, packetLen, pDebugMetadata);
+                }
+                vkReadStream->clearPool();
+                if (m_queueSubmitWithCommandsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+            case OP_vkResetFencesAsyncGOOGLE: {
+                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
+                                      "VkDecoder vkResetFencesAsyncGOOGLE");
+                VkDevice device;
+                uint32_t fenceCount;
+                const VkFence* pFences;
+                // Begin global wrapped dispatchable handle unboxing for device;
+                device = readStreamHandle<VkDevice>(readStreamPtrPtr);
+                auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
+                readStreamBytes(readStreamPtrPtr, &fenceCount, sizeof(uint32_t));
+                vkReadStream->alloc((void**)&pFences, fenceCount * sizeof(const VkFence));
+                readStreamHandles(
+                    readStreamPtrPtr, (VkFence*)pFences, fenceCount,
+                    [](uint64_t handle) { return unbox_VkFence(Boxed<VkFence>::fromRaw(handle)); });
+                if (m_logCalls) {
+                    GFXSTREAM_INFO("stream %p: call vkResetFencesAsyncGOOGLE 0x%llx 0x%llx 0x%llx ",
+                                   ioStream, (unsigned long long)device,
+                                   (unsigned long long)fenceCount, (unsigned long long)pFences);
+                }
+                if (CC_LIKELY(vk)) {
+                    m_state->on_vkResetFencesAsyncGOOGLE(&m_pool, snapshotApiCallHandle, device,
+                                                         fenceCount, pFences);
+                }
+                vkStream->unsetHandleMapping();
+                if (m_snapshotsEnabled) {
+                    m_state->snapshot()->vkResetFencesAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
+                                                                  packet, packetLen, device,
+                                                                  fenceCount, pFences);
+                }
+                vkReadStream->clearPool();
+                if (m_queueSubmitWithCommandsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+            case OP_vkResetCommandPoolAsyncGOOGLE: {
+                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
+                                      "VkDecoder vkResetCommandPoolAsyncGOOGLE");
+                VkDevice device;
+                VkCommandPool commandPool;
+                VkCommandPoolResetFlags flags;
+                // Begin global wrapped dispatchable handle unboxing for device;
+                device = readStreamHandle<VkDevice>(readStreamPtrPtr);
+                auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
+                commandPool = unbox_VkCommandPool(
+                    Boxed<VkCommandPool>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
+                readStreamBytes(readStreamPtrPtr, &flags, sizeof(VkCommandPoolResetFlags));
+                if (m_logCalls) {
+                    GFXSTREAM_INFO(
+                        "stream %p: call vkResetCommandPoolAsyncGOOGLE 0x%llx 0x%llx 0x%llx ",
+                        ioStream, (unsigned long long)device, (unsigned long long)commandPool,
+                        (unsigned long long)flags);
+                }
+                if (CC_LIKELY(vk)) {
+                    m_state->on_vkResetCommandPoolAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
+                                                              device, commandPool, flags);
+                }
+                vkStream->unsetHandleMapping();
+                if (m_snapshotsEnabled) {
+                    m_state->snapshot()->vkResetCommandPoolAsyncGOOGLE(
+                        &m_pool, snapshotApiCallHandle, packet, packetLen, device, commandPool,
+                        flags);
+                }
+                vkReadStream->clearPool();
+                if (m_queueSubmitWithCommandsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+            case OP_vkResetDescriptorPoolAsyncGOOGLE: {
+                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
+                                      "VkDecoder vkResetDescriptorPoolAsyncGOOGLE");
+                VkDevice device;
+                VkDescriptorPool descriptorPool;
+                VkDescriptorPoolResetFlags flags;
+                // Begin global wrapped dispatchable handle unboxing for device;
+                device = readStreamHandle<VkDevice>(readStreamPtrPtr);
+                auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
+                descriptorPool = unbox_VkDescriptorPool(
+                    Boxed<VkDescriptorPool>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
+                readStreamBytes(readStreamPtrPtr, &flags, sizeof(VkDescriptorPoolResetFlags));
+                if (m_logCalls) {
+                    GFXSTREAM_INFO(
+                        "stream %p: call vkResetDescriptorPoolAsyncGOOGLE 0x%llx 0x%llx 0x%llx ",
+                        ioStream, (unsigned long long)device, (unsigned long long)descriptorPool,
+                        (unsigned long long)flags);
+                }
+                if (CC_LIKELY(vk)) {
+                    m_state->on_vkResetDescriptorPoolAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
+                                                                 device, descriptorPool, flags);
+                }
+                vkStream->unsetHandleMapping();
+                if (m_snapshotsEnabled) {
+                    m_state->snapshot()->vkResetDescriptorPoolAsyncGOOGLE(
+                        &m_pool, snapshotApiCallHandle, packet, packetLen, device, descriptorPool,
+                        flags);
+                }
+                vkReadStream->clearPool();
+                if (m_queueSubmitWithCommandsEnabled)
+                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+            case OP_vkResetEventAsyncGOOGLE: {
+                GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DECODER_CATEGORY,
+                                      "VkDecoder vkResetEventAsyncGOOGLE");
+                VkDevice device;
+                VkEvent event;
+                // Begin global wrapped dispatchable handle unboxing for device;
+                device = readStreamHandle<VkDevice>(readStreamPtrPtr);
+                auto vk = dispatch_VkDevice(Boxed<VkDevice>(device));
+                event = unbox_VkEvent(
+                    Boxed<VkEvent>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
+                if (m_logCalls) {
+                    GFXSTREAM_INFO("stream %p: call vkResetEventAsyncGOOGLE 0x%llx 0x%llx ",
+                                   ioStream, (unsigned long long)device, (unsigned long long)event);
+                }
+                if (CC_LIKELY(vk)) {
+                    m_state->on_vkResetEventAsyncGOOGLE(&m_pool, snapshotApiCallHandle, device,
+                                                        event);
+                }
+                vkStream->unsetHandleMapping();
+                if (m_snapshotsEnabled) {
+                    m_state->snapshot()->vkResetEventAsyncGOOGLE(&m_pool, snapshotApiCallHandle,
+                                                                 packet, packetLen, device, event);
                 }
                 vkReadStream->clearPool();
                 if (m_queueSubmitWithCommandsEnabled)

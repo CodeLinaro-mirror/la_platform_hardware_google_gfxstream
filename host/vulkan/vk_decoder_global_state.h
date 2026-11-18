@@ -957,6 +957,19 @@ class VkDecoderGlobalState {
                                       VkFence fence);
     void on_vkQueueWaitIdleAsyncGOOGLE(gfxstream::base::BumpPool* pool,
                                        VkSnapshotApiCallHandle apiCallHandle, VkQueue queue);
+    void on_vkResetFencesAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                     VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                     uint32_t fenceCount, const VkFence* pFences);
+    void on_vkResetCommandPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                          VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                          VkCommandPool commandPool, VkCommandPoolResetFlags flags);
+    void on_vkResetDescriptorPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                             VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                             VkDescriptorPool descriptorPool,
+                                             VkDescriptorPoolResetFlags flags);
+    void on_vkResetEventAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                    VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+                                    VkEvent event);
     void on_vkQueueBindSparseAsyncGOOGLE(gfxstream::base::BumpPool* pool,
                                          VkSnapshotApiCallHandle apiCallHandle, VkQueue queue,
                                          uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo,
@@ -1090,6 +1103,9 @@ class VkDecoderGlobalState {
 
     // Fence waits
     VkResult waitForFence(Boxed<VkFence> boxed_fence, uint64_t timeout);
+    VkResult waitForFence(Boxed<VkDevice> boxed_device, Boxed<VkFence> boxed_fence,
+                          uint64_t timeout);
+    void cleanupContextExportedSemaphoreSyncs(uint32_t contextId);
 
     // Wait for present (vkQueueSignalReleaseImageANDROID). This explicitly
     // requires the image to be presented again versus how many times it's been

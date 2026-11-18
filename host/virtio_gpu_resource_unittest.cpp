@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
+#include "virtgpu_gfxstream_protocol.h"
 #include "virtio_gpu_format_utils.h"
 #include "virtio_gpu_frontend.h"
 #include "virtio_gpu_pipe.h"
@@ -267,6 +268,17 @@ TEST(VirtioGpuResourceSecurityTest, RejectsUndersizedLinearBackingOnBufferAndCol
     EXPECT_EQ(cbResOpt->TransferWrite(0, &tinyBox, std::nullopt), -EINVAL);
 }
 #endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+
+TEST(VirtioGpuFrontendCapsTest, VulkanCapsetAdvertisesAsyncResetsByDefault) {
+    VirtioGpuFrontend frontend;
+    uint32_t capsetSize = 0;
+    frontend.getCapset(VIRTGPU_CAPSET_GFXSTREAM_VULKAN, &capsetSize);
+    ASSERT_EQ(capsetSize, sizeof(struct gfxstream::vulkanCapset));
+
+    struct gfxstream::vulkanCapset capset = {};
+    frontend.fillCaps(VIRTGPU_CAPSET_GFXSTREAM_VULKAN, &capset);
+    EXPECT_EQ(capset.hasAsyncResets, 1u);
+}
 
 }  // namespace
 }  // namespace host

@@ -18,6 +18,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <ctime>
+#include <future>
 #include <thread>
 
 #include "gfxstream/testing/TestUtils.h"
@@ -33,7 +35,15 @@ struct CommandBufferCleanupProbe {
 };
 
 struct VkDecoderGlobalStateTestPeer {
-    VkDecoderGlobalState::Impl impl;
+    VkDecoderGlobalState state{nullptr};
+    VkDecoderGlobalState::Impl& impl = *state.mImpl;
+    VkDecoderGlobalState* prevGlobalState = nullptr;
+
+    VkDecoderGlobalStateTestPeer() : prevGlobalState(sGlobalDecoderState) {
+        sGlobalDecoderState = &state;
+    }
+
+    ~VkDecoderGlobalStateTestPeer() { sGlobalDecoderState = prevGlobalState; }
 
     void registerDescriptorPool(VkDescriptorPool pool, std::vector<uint64_t> poolIds = {}) {
         std::lock_guard<std::mutex> lock(impl.mMutex);
@@ -375,6 +385,221 @@ struct VkDecoderGlobalStateTestPeer {
         return it != map.end() &&
                it->second.writeType == DescriptorSetInfo::DescriptorWriteType::ImageInfo &&
                it->second.imageInfo.imageView == expectedView;
+    }
+
+    void setVulkanQueueSubmitWithCommands(bool enabled) {
+        impl.mTestFeatures.VulkanQueueSubmitWithCommands.setEnabled(enabled);
+    }
+
+    struct ExportFenceSnapshot {
+        bool exists = false;
+        Boxed<VkFence> boxed;
+        uint32_t pendingExportWaits = 0;
+        bool recycleWhenExportWaitsDone = false;
+    };
+
+    void registerDeviceWithExternalFencePool(VkDevice unboxedDevice, Boxed<VkDevice> boxedDevice,
+                                             VulkanDispatch* vk,
+                                             std::optional<uint32_t> contextId = std::nullopt,
+                                             VulkanDispatch* globalVk = nullptr) {
+        if (globalVk) {
+            impl.m_vk = globalVk;
+        }
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        DeviceInfo& devInfo = impl.mDeviceInfo[unboxedDevice];
+        devInfo.boxed = boxedDevice;
+        devInfo.virtioGpuContextId = contextId;
+        devInfo.decompPipelines =
+            std::make_unique<GpuDecompressionPipelineManager>(vk, unboxedDevice);
+        devInfo.deviceOpTracker = std::make_shared<DeviceOpTracker>(unboxedDevice, vk);
+        devInfo.externalFencePool =
+            std::make_unique<ExternalFencePool<VulkanDispatch>>(vk, unboxedDevice);
+    }
+
+    void registerFence(VkDevice unboxedDevice, VulkanDispatch* vk, VkFence fence,
+                       Boxed<VkFence> boxed) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        FenceInfo& info = impl.mFenceInfo[fence];
+        info.device = unboxedDevice;
+        info.vk = vk;
+        info.boxed = boxed;
+        info.external = false;
+        info.state = FenceInfo::State::kWaitable;
+    }
+
+    void registerExternalFence(VkDevice unboxedDevice, VulkanDispatch* vk, VkFence fence,
+                               Boxed<VkFence> boxed, uint32_t pendingExportWaits = 0,
+                               bool recycleWhenExportWaitsDone = false) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        FenceInfo& info = impl.mFenceInfo[fence];
+        info.device = unboxedDevice;
+        info.vk = vk;
+        info.boxed = boxed;
+        info.external = true;
+        info.generation = ++impl.mNextFenceGeneration;
+        info.state = FenceInfo::State::kWaitable;
+        info.pendingExportWaits = pendingExportWaits;
+        info.recycleWhenExportWaitsDone = recycleWhenExportWaitsDone;
+    }
+
+    void registerExportSemaphoreSync(VkDevice unboxedDevice, VulkanDispatch* vk, uint64_t syncId,
+                                     VkFence underlyingFence, uint32_t contextId = 0) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        ExportedSemaphoreSyncInfo& syncInfo =
+            impl.mExportedSemaphoreSyncs[{.device = unboxedDevice, .syncId = syncId}];
+        syncInfo.device = unboxedDevice;
+        syncInfo.contextId = contextId;
+        syncInfo.vk = vk;
+        syncInfo.underlying = underlyingFence;
+        syncInfo.tracksOrigFenceWait = true;
+    }
+
+    bool hasExportSemaphoreSync(VkDevice unboxedDevice, uint64_t syncId) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        return impl.mExportedSemaphoreSyncs.find({.device = unboxedDevice, .syncId = syncId}) !=
+               impl.mExportedSemaphoreSyncs.end();
+    }
+
+    ExportFenceSnapshot getExportFenceSnapshot(VkFence fence) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        auto* info = gfxstream::base::find(impl.mFenceInfo, fence);
+        if (!info) {
+            return {};
+        }
+        return {
+            .exists = true,
+            .boxed = info->boxed,
+            .pendingExportWaits = info->pendingExportWaits,
+            .recycleWhenExportWaitsDone = info->recycleWhenExportWaitsDone,
+        };
+    }
+
+    void registerSemaphoreWithLatestFence(VkDevice unboxedDevice, VulkanDispatch* vk,
+                                          VkSemaphore semaphore, Boxed<VkSemaphore> boxedSemaphore,
+                                          VkFence latestFence, DeviceOpWaitable latestUse,
+                                          std::weak_ptr<void> latestFenceLifetime = {}) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        DeviceInfo& devInfo = impl.mDeviceInfo[unboxedDevice];
+        if (!devInfo.deviceOpTracker) {
+            devInfo.deviceOpTracker = std::make_shared<DeviceOpTracker>(unboxedDevice, vk);
+        }
+        SemaphoreInfo& semInfo = impl.mSemaphoreInfo[semaphore];
+        semInfo.device = unboxedDevice;
+        semInfo.boxed = boxedSemaphore;
+        auto* fi = gfxstream::base::find(impl.mFenceInfo, latestFence);
+        semInfo.latestFence = latestFence;
+        semInfo.latestFenceGeneration = fi ? fi->generation : 0;
+        semInfo.latestFenceLifetime = std::move(latestFenceLifetime);
+        semInfo.latestUse = std::move(latestUse);
+    }
+
+    VkFence popExternalFence(VkDevice unboxedDevice) {
+        VkFenceCreateInfo createInfo = {
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+        };
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        return impl.mDeviceInfo[unboxedDevice].externalFencePool->pop(&createInfo);
+    }
+
+    std::vector<VkFence> popAllExternalFences(VkDevice unboxedDevice) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        return impl.mDeviceInfo[unboxedDevice].externalFencePool->popAll();
+    }
+
+    void clearDeviceAndFenceInfo(VkDevice unboxedDevice) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        impl.mExportedSemaphoreSyncs.clear();
+        impl.mSemaphoreInfo.clear();
+        impl.mFenceInfo.clear();
+        impl.mDeviceInfo.erase(unboxedDevice);
+    }
+
+    VkResult getSemaphoreGOOGLE(Boxed<VkDevice> boxedDevice, VkSemaphore semaphore,
+                                uint64_t syncId) {
+        gfxstream::base::BumpPool pool;
+        return impl.on_vkGetSemaphoreGOOGLE(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                            semaphore, syncId);
+    }
+
+    VkResult resetFences(Boxed<VkDevice> boxedDevice, uint32_t fenceCount, const VkFence* pFences) {
+        gfxstream::base::BumpPool pool;
+        return impl.on_vkResetFences(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, fenceCount,
+                                     pFences);
+    }
+
+    VkResult waitForFence(Boxed<VkDevice> boxedDevice, Boxed<VkFence> boxedFence,
+                          uint64_t timeout) {
+        return state.waitForFence(boxedDevice, boxedFence, timeout);
+    }
+
+    void cleanupContextExportedSemaphoreSyncs(uint32_t contextId) {
+        state.cleanupContextExportedSemaphoreSyncs(contextId);
+    }
+
+    void registerNotWaitableFence(VkDevice unboxedDevice, VulkanDispatch* vk, VkFence fence,
+                                  Boxed<VkFence> boxed) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        FenceInfo& info = impl.mFenceInfo[fence];
+        info.device = unboxedDevice;
+        info.vk = vk;
+        info.boxed = boxed;
+        info.external = false;
+        info.generation = ++impl.mNextFenceGeneration;
+        info.state = FenceInfo::State::kNotWaitable;
+    }
+
+    VkResult createFence(Boxed<VkDevice> boxedDevice, bool exportSyncFd,
+                         Boxed<VkFence>* outBoxedFence) {
+        VkExportFenceCreateInfo exportCi = {
+            .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+            .pNext = nullptr,
+            .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        VkFenceCreateInfo createInfo = {
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = exportSyncFd ? &exportCi : nullptr,
+            .flags = 0,
+        };
+        VkFence rawFence = VK_NULL_HANDLE;
+        gfxstream::base::BumpPool pool;
+        VkResult res = impl.on_vkCreateFence(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                             &createInfo, nullptr, &rawFence);
+        *outBoxedFence = Boxed<VkFence>(rawFence);
+        return res;
+    }
+
+    void clearAll() {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        impl.clearLocked();
+    }
+
+    uint32_t activeAsyncDeviceWaits(VkDevice unboxedDevice) {
+        std::shared_ptr<AsyncDeviceWaitState> waitState;
+        {
+            std::lock_guard<std::mutex> lock(impl.mMutex);
+            auto* devInfo = gfxstream::base::find(impl.mDeviceInfo, unboxedDevice);
+            if (!devInfo) {
+                return 0;
+            }
+            waitState = devInfo->asyncWaitState;
+        }
+        if (!waitState) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(waitState->mutex);
+        return waitState->activeOps;
+    }
+
+    void destroyFence(VkDevice device, VulkanDispatch* vk, VkFence fence) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        impl.destroyFenceLocked(device, vk, fence, /*allowExternalFenceRecycling=*/true);
+    }
+
+    void destroyDevice(Boxed<VkDevice> boxedDevice) {
+        gfxstream::base::BumpPool pool;
+        impl.on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
     }
 };
 
@@ -1356,6 +1581,891 @@ TEST(VkDecoderGlobalStateBindlessDescriptorTest,
     delete_VkDescriptorSetLayout(boxedIubLayout);
     delete_VkDevice(boxedDevice);
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST(VkDecoderSeqnoBackoffTest, WaitsWithSleepBackoffAndResumesWhenSeqnoAdvances) {
+    VkDecoderGlobalStateTestPeer peer;
+    peer.setVulkanQueueSubmitWithCommands(true);
+
+    auto resources = ProcessResources::create();
+    ASSERT_NE(nullptr, resources);
+    std::atomic<uint32_t>* seqnoPtr = resources->getSequenceNumberPtr();
+    ASSERT_NE(nullptr, seqnoPtr);
+    EXPECT_EQ(0u, seqnoPtr->load());
+
+    // Build a 20-byte OP_vkTraceAsyncGOOGLE packet with seqno = 2 (waiting for seqno 1).
+    std::vector<uint8_t> packet(20, 0);
+    const uint32_t opcode = OP_vkTraceAsyncGOOGLE;
+    const uint32_t packetLen = 20;
+    const uint32_t seqno = 2;
+    const uint64_t traceId = 77;
+    std::memcpy(packet.data(), &opcode, sizeof(opcode));
+    std::memcpy(packet.data() + 4, &packetLen, sizeof(packetLen));
+    std::memcpy(packet.data() + 8, &seqno, sizeof(seqno));
+    std::memcpy(packet.data() + 12, &traceId, sizeof(traceId));
+
+    std::atomic<bool> shouldExit{false};
+    std::atomic<uint64_t> threadCpuTimeUs{0};
+    std::promise<void> enteredDecode;
+    auto enteredFuture = enteredDecode.get_future();
+
+    auto decodeFuture = std::async(std::launch::async, [&]() -> size_t {
+        VkDecoder decoder;
+        TrivialStream trivialStream;
+        GfxApiLogger logger;
+        VkDecoderContext context = {
+            .processName = "seqno-backoff-test",
+            .gfxApiLogger = &logger,
+            .shouldExit = &shouldExit,
+        };
+        enteredDecode.set_value();
+        const size_t consumed =
+            decoder.decode(packet.data(), packet.size(), &trivialStream, resources.get(), context);
+#if defined(__linux__)
+        struct timespec ts = {};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+            threadCpuTimeUs.store(static_cast<uint64_t>(ts.tv_sec) * 1'000'000ULL +
+                                  static_cast<uint64_t>(ts.tv_nsec) / 1000ULL);
+        }
+#endif
+        return consumed;
+    });
+    struct ExitGuard {
+        std::atomic<bool>& flag;
+        ~ExitGuard() { flag.store(true, std::memory_order_relaxed); }
+    } exitGuard{shouldExit};
+
+    ASSERT_EQ(std::future_status::ready, enteredFuture.wait_for(std::chrono::milliseconds(200)));
+    // Hold seqno at 0 for 30ms so the decoder enters its backoff loop.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(0u, seqnoPtr->load());
+
+    // Advance seqno to 1; decoder should wake up promptly, process seqno 2, and advance seqno to 2.
+    seqnoPtr->store(1, std::memory_order_seq_cst);
+    ASSERT_EQ(std::future_status::ready, decodeFuture.wait_for(std::chrono::milliseconds(500)));
+    EXPECT_EQ(packet.size(), decodeFuture.get());
+    EXPECT_EQ(2u, seqnoPtr->load());
+#if defined(__linux__)
+    // With a 100 us sleep backoff after 1000 spins, 30ms of waiting should consume well under
+    // 10ms of thread CPU time (whereas an unbounded sched_yield loop burns ~30ms of CPU time).
+    EXPECT_LT(threadCpuTimeUs.load(), 10'000ULL);
+#endif
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest, DefersRecycleUntilExportWaitCompletes) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch vk = {};
+    static std::atomic<uint64_t> nextReplacement{0x4210'0000ULL};
+    nextReplacement.store(0x4210'0000ULL);
+    vk.vkCreateFence = [](VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*,
+                          VkFence* pFence) -> VkResult {
+        *pFence = reinterpret_cast<VkFence>(nextReplacement.fetch_add(1));
+        return VK_SUCCESS;
+    };
+    vk.vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_SUCCESS; };
+    vk.vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult { return VK_SUCCESS; };
+    vk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) -> VkResult {
+        return VK_SUCCESS;
+    };
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x4200'0001ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &vk);
+
+    constexpr int kExtraDeferredFences = 32;
+    VkFence origFence = reinterpret_cast<VkFence>(0x4201'0000ULL);
+    VkFence normalFence = reinterpret_cast<VkFence>(0x4201'0100ULL);
+    constexpr uint64_t kSyncId = 0x4202'0000ULL;
+    std::vector<VkFence> resetList;
+    std::vector<Boxed<VkFence>> boxedFences;
+    resetList.push_back(origFence);
+    boxedFences.push_back(new_boxed_non_dispatchable_VkFence(origFence));
+    for (int i = 0; i < kExtraDeferredFences; ++i) {
+        VkFence extra = reinterpret_cast<VkFence>(0x4201'0001ULL + i);
+        resetList.push_back(extra);
+        boxedFences.push_back(new_boxed_non_dispatchable_VkFence(extra));
+    }
+    resetList.push_back(normalFence);
+    boxedFences.push_back(new_boxed_non_dispatchable_VkFence(normalFence));
+
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &vk);
+    for (size_t i = 0; i < resetList.size(); ++i) {
+        const uint32_t pendingWaits = (resetList[i] == normalFence) ? 0u : 1u;
+        peer.registerExternalFence(unboxedDevice, &vk, resetList[i], boxedFences[i], pendingWaits);
+    }
+    peer.registerExportSemaphoreSync(unboxedDevice, &vk, kSyncId, origFence);
+
+    // Reset all external fences in one call so inserting replacements forces mFenceInfo to rehash.
+    EXPECT_EQ(VK_SUCCESS, peer.resetFences(boxedDevice, static_cast<uint32_t>(resetList.size()),
+                                           resetList.data()));
+
+    {
+        auto origSnap = peer.getExportFenceSnapshot(origFence);
+        ASSERT_TRUE(origSnap.exists);
+        EXPECT_EQ(Boxed<VkFence>{}, origSnap.boxed);
+        EXPECT_EQ(1u, origSnap.pendingExportWaits);
+        EXPECT_TRUE(origSnap.recycleWhenExportWaitsDone);
+
+        auto pooled = peer.popAllExternalFences(unboxedDevice);
+        ASSERT_EQ(1u, pooled.size());
+        EXPECT_EQ(normalFence, pooled[0]);
+    }
+
+    // Once the exported semaphore sync wait completes, origFence is recycled into the pool.
+    EXPECT_EQ(VK_SUCCESS,
+              peer.waitForFence(boxedDevice, Boxed<VkFence>::fromRaw(kSyncId), 1'000'000ULL));
+
+    {
+        auto origSnap = peer.getExportFenceSnapshot(origFence);
+        ASSERT_TRUE(origSnap.exists);
+        EXPECT_EQ(0u, origSnap.pendingExportWaits);
+        EXPECT_FALSE(origSnap.recycleWhenExportWaitsDone);
+
+        auto pooled = peer.popAllExternalFences(unboxedDevice);
+        ASSERT_EQ(1u, pooled.size());
+        EXPECT_EQ(origFence, pooled[0]);
+    }
+
+    peer.clearDeviceAndFenceInfo(unboxedDevice);
+    for (auto boxed : boxedFences) {
+        delete_VkFence(boxed);
+    }
+    delete_VkDevice(boxedDevice);
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest,
+     CleanupContextExportedSemaphoreSyncsRecyclesDeferredUnderlyingFence) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch vk = {};
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x4200'0002ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &vk);
+
+    constexpr uint32_t kContextId = 7u;
+    constexpr uint64_t kSyncId = 1ULL;
+    VkFence origFence = reinterpret_cast<VkFence>(0x4203'0000ULL);
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &vk, kContextId);
+    peer.registerExternalFence(unboxedDevice, &vk, origFence, Boxed<VkFence>{},
+                               /*pendingExportWaits=*/1u, /*recycleWhenExportWaitsDone=*/true);
+    peer.registerExportSemaphoreSync(unboxedDevice, &vk, kSyncId, origFence, kContextId);
+    EXPECT_TRUE(peer.hasExportSemaphoreSync(unboxedDevice, kSyncId));
+
+    peer.cleanupContextExportedSemaphoreSyncs(kContextId);
+
+    {
+        EXPECT_FALSE(peer.hasExportSemaphoreSync(unboxedDevice, kSyncId));
+        auto origSnap = peer.getExportFenceSnapshot(origFence);
+        ASSERT_TRUE(origSnap.exists);
+        EXPECT_EQ(0u, origSnap.pendingExportWaits);
+        EXPECT_FALSE(origSnap.recycleWhenExportWaitsDone);
+
+        auto pooled = peer.popAllExternalFences(unboxedDevice);
+        ASSERT_EQ(1u, pooled.size());
+        EXPECT_EQ(origFence, pooled[0]);
+    }
+
+    peer.clearDeviceAndFenceInfo(unboxedDevice);
+    delete_VkDevice(boxedDevice);
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest, PullsAlreadyPooledFenceBackOutOnSemaphoreExport) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch vk = {};
+    static std::atomic<uint64_t> nextSemaphore{0x4220'0000ULL};
+    nextSemaphore.store(0x4220'0000ULL);
+    vk.vkCreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*,
+                              VkSemaphore* pSemaphore) -> VkResult {
+        *pSemaphore = reinterpret_cast<VkSemaphore>(nextSemaphore.fetch_add(1));
+        return VK_SUCCESS;
+    };
+    vk.vkDestroySemaphore = [](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
+    vk.vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_SUCCESS; };
+    vk.vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult { return VK_SUCCESS; };
+    vk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) -> VkResult {
+        return VK_SUCCESS;
+    };
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x4200'0003ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &vk);
+    VkFence origFence = reinterpret_cast<VkFence>(0x4205'0000ULL);
+    Boxed<VkFence> boxedOrigFence = new_boxed_non_dispatchable_VkFence(origFence);
+    VkSemaphore origSemaphore = reinterpret_cast<VkSemaphore>(0x4206'0000ULL);
+    Boxed<VkSemaphore> boxedSemaphore = new_boxed_non_dispatchable_VkSemaphore(origSemaphore);
+    constexpr uint64_t kSyncId = 0x4207'0000ULL;
+
+    std::promise<void> pendingOp;
+    DeviceOpWaitable pendingWaitable = pendingOp.get_future().share();
+
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &vk);
+    peer.registerExternalFence(unboxedDevice, &vk, origFence, boxedOrigFence);
+    peer.registerSemaphoreWithLatestFence(unboxedDevice, &vk, origSemaphore, boxedSemaphore,
+                                          origFence, pendingWaitable);
+
+    // Guest destroys origFence before vkGetSemaphoreGOOGLE, pushing it into externalFencePool.
+    peer.destroyFence(unboxedDevice, &vk, origFence);
+
+    // Exporting the semaphore while its submission is still pending must pull origFence back out
+    // of externalFencePool so pop() cannot reset and reuse it before waitForFence completes.
+    EXPECT_EQ(VK_SUCCESS, peer.getSemaphoreGOOGLE(boxedDevice, origSemaphore, kSyncId));
+    EXPECT_EQ(VK_NULL_HANDLE, peer.popExternalFence(unboxedDevice));
+    {
+        auto origSnap = peer.getExportFenceSnapshot(origFence);
+        ASSERT_TRUE(origSnap.exists);
+        EXPECT_EQ(1u, origSnap.pendingExportWaits);
+        EXPECT_TRUE(origSnap.recycleWhenExportWaitsDone);
+    }
+
+    // Once waitForFence finishes, origFence is returned to externalFencePool.
+    EXPECT_EQ(VK_SUCCESS,
+              peer.waitForFence(boxedDevice, Boxed<VkFence>::fromRaw(kSyncId), 1'000'000ULL));
+    {
+        auto origSnap = peer.getExportFenceSnapshot(origFence);
+        ASSERT_TRUE(origSnap.exists);
+        EXPECT_EQ(0u, origSnap.pendingExportWaits);
+        EXPECT_FALSE(origSnap.recycleWhenExportWaitsDone);
+
+        auto pooled = peer.popAllExternalFences(unboxedDevice);
+        ASSERT_EQ(1u, pooled.size());
+        EXPECT_EQ(origFence, pooled[0]);
+    }
+
+    pendingOp.set_value();
+    peer.clearDeviceAndFenceInfo(unboxedDevice);
+    delete_VkSemaphore(boxedSemaphore);
+    delete_VkFence(boxedOrigFence);
+    delete_VkDevice(boxedDevice);
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest,
+     SameSyncIdAcrossContextsAndIntegerFenceHandleDoNotCollide) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch vk = {};
+    static std::atomic<uint64_t> nextSemaphore{0x4230'0000ULL};
+    nextSemaphore.store(0x4230'0000ULL);
+    vk.vkCreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*,
+                              VkSemaphore* pSemaphore) -> VkResult {
+        *pSemaphore = reinterpret_cast<VkSemaphore>(nextSemaphore.fetch_add(1));
+        return VK_SUCCESS;
+    };
+    vk.vkDestroySemaphore = [](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
+    vk.vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_SUCCESS; };
+    vk.vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult { return VK_SUCCESS; };
+    vk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) -> VkResult {
+        return VK_SUCCESS;
+    };
+
+    VkDevice devA = reinterpret_cast<VkDevice>(0x4200'0010ULL);
+    VkDevice devB = reinterpret_cast<VkDevice>(0x4200'0020ULL);
+    VkDevice devZeroCtx = reinterpret_cast<VkDevice>(0x4200'0021ULL);
+    Boxed<VkDevice> boxedDevA = new_boxed_VkDevice(devA, &vk);
+    Boxed<VkDevice> boxedDevB = new_boxed_VkDevice(devB, &vk);
+    Boxed<VkDevice> boxedDevZeroCtx = new_boxed_VkDevice(devZeroCtx, &vk);
+    peer.registerDeviceWithExternalFencePool(devA, boxedDevA, &vk, /*contextId=*/0u);
+    peer.registerDeviceWithExternalFencePool(devB, boxedDevB, &vk, /*contextId=*/20u);
+    peer.registerDeviceWithExternalFencePool(devZeroCtx, boxedDevZeroCtx, &vk, /*contextId=*/0u);
+
+    // Integer VkFence handle 1 in mFenceInfo on devA + identical syncId = 1 across both different
+    // Virtio-GPU contexts AND multiple devices sharing contextId = 0.
+    constexpr uint64_t kSyncId = 1ULL;
+    VkFence fenceA = reinterpret_cast<VkFence>(kSyncId);
+    VkFence fenceB = reinterpret_cast<VkFence>(0x4231'0000ULL);
+    VkFence fenceZeroCtx = reinterpret_cast<VkFence>(0x4231'0001ULL);
+    Boxed<VkFence> boxedFenceA = new_boxed_non_dispatchable_VkFence(fenceA);
+    Boxed<VkFence> boxedFenceB = new_boxed_non_dispatchable_VkFence(fenceB);
+    Boxed<VkFence> boxedFenceZeroCtx = new_boxed_non_dispatchable_VkFence(fenceZeroCtx);
+    VkSemaphore semA = reinterpret_cast<VkSemaphore>(0x4232'0001ULL);
+    VkSemaphore semB = reinterpret_cast<VkSemaphore>(0x4232'0002ULL);
+    VkSemaphore semZeroCtx = reinterpret_cast<VkSemaphore>(0x4232'0003ULL);
+    Boxed<VkSemaphore> boxedSemA = new_boxed_non_dispatchable_VkSemaphore(semA);
+    Boxed<VkSemaphore> boxedSemB = new_boxed_non_dispatchable_VkSemaphore(semB);
+    Boxed<VkSemaphore> boxedSemZeroCtx = new_boxed_non_dispatchable_VkSemaphore(semZeroCtx);
+
+    std::promise<void> pendingOp;
+    DeviceOpWaitable pendingWaitable = pendingOp.get_future().share();
+
+    peer.registerExternalFence(devA, &vk, fenceA, boxedFenceA);
+    peer.registerExternalFence(devB, &vk, fenceB, boxedFenceB);
+    peer.registerExternalFence(devZeroCtx, &vk, fenceZeroCtx, boxedFenceZeroCtx);
+    peer.registerSemaphoreWithLatestFence(devA, &vk, semA, boxedSemA, fenceA, pendingWaitable);
+    peer.registerSemaphoreWithLatestFence(devB, &vk, semB, boxedSemB, fenceB, pendingWaitable);
+    peer.registerSemaphoreWithLatestFence(devZeroCtx, &vk, semZeroCtx, boxedSemZeroCtx,
+                                          fenceZeroCtx, pendingWaitable);
+
+    EXPECT_EQ(VK_SUCCESS, peer.getSemaphoreGOOGLE(boxedDevA, semA, kSyncId));
+    EXPECT_EQ(VK_SUCCESS, peer.getSemaphoreGOOGLE(boxedDevB, semB, kSyncId));
+    EXPECT_EQ(VK_SUCCESS, peer.getSemaphoreGOOGLE(boxedDevZeroCtx, semZeroCtx, kSyncId));
+    EXPECT_TRUE(peer.hasExportSemaphoreSync(devA, kSyncId));
+    EXPECT_TRUE(peer.hasExportSemaphoreSync(devB, kSyncId));
+    EXPECT_TRUE(peer.hasExportSemaphoreSync(devZeroCtx, kSyncId));
+
+    // Context 0 cleanup must be a no-op so shared-zero-context transports cannot wipe other
+    // devices' exports.
+    peer.cleanupContextExportedSemaphoreSyncs(0u);
+    EXPECT_TRUE(peer.hasExportSemaphoreSync(devA, kSyncId));
+    EXPECT_TRUE(peer.hasExportSemaphoreSync(devZeroCtx, kSyncId));
+
+    EXPECT_EQ(VK_SUCCESS,
+              peer.waitForFence(boxedDevA, Boxed<VkFence>::fromRaw(kSyncId), 1'000'000ULL));
+    EXPECT_FALSE(peer.hasExportSemaphoreSync(devA, kSyncId));
+    EXPECT_TRUE(peer.hasExportSemaphoreSync(devB, kSyncId));
+    EXPECT_TRUE(peer.hasExportSemaphoreSync(devZeroCtx, kSyncId));
+
+    EXPECT_EQ(VK_SUCCESS,
+              peer.waitForFence(boxedDevB, Boxed<VkFence>::fromRaw(kSyncId), 1'000'000ULL));
+    EXPECT_EQ(VK_SUCCESS,
+              peer.waitForFence(boxedDevZeroCtx, Boxed<VkFence>::fromRaw(kSyncId), 1'000'000ULL));
+    EXPECT_FALSE(peer.hasExportSemaphoreSync(devB, kSyncId));
+    EXPECT_FALSE(peer.hasExportSemaphoreSync(devZeroCtx, kSyncId));
+
+    pendingOp.set_value();
+    peer.clearDeviceAndFenceInfo(devA);
+    peer.clearDeviceAndFenceInfo(devB);
+    peer.clearDeviceAndFenceInfo(devZeroCtx);
+    delete_VkSemaphore(boxedSemA);
+    delete_VkSemaphore(boxedSemB);
+    delete_VkSemaphore(boxedSemZeroCtx);
+    delete_VkFence(boxedFenceA);
+    delete_VkFence(boxedFenceB);
+    delete_VkFence(boxedFenceZeroCtx);
+    delete_VkDevice(boxedDevA);
+    delete_VkDevice(boxedDevB);
+    delete_VkDevice(boxedDevZeroCtx);
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest,
+     DestroyDeviceDestroysUnpooledPooledAndDeferredExternalFencesOnce) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch globalVk = {};
+    VulkanDispatch deviceVk = {};
+    static std::vector<VkFence>* sDestroyedFences = nullptr;
+    std::vector<VkFence> destroyedFences;
+    sDestroyedFences = &destroyedFences;
+
+    globalVk.vkDestroyDevice = [](VkDevice, const VkAllocationCallbacks*) {};
+    deviceVk.vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
+    deviceVk.vkDestroyDescriptorSetLayout = [](VkDevice, VkDescriptorSetLayout,
+                                               const VkAllocationCallbacks*) {};
+    deviceVk.vkDestroyPipelineLayout = [](VkDevice, VkPipelineLayout,
+                                          const VkAllocationCallbacks*) {};
+    deviceVk.vkCreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo*,
+                                    const VkAllocationCallbacks*,
+                                    VkSemaphore* pSemaphore) -> VkResult {
+        *pSemaphore = reinterpret_cast<VkSemaphore>(0x4240'0099ULL);
+        return VK_SUCCESS;
+    };
+    deviceVk.vkDestroySemaphore = [](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
+    deviceVk.vkDestroyFence = [](VkDevice, VkFence fence, const VkAllocationCallbacks*) {
+        if (sDestroyedFences) {
+            sDestroyedFences->push_back(fence);
+        }
+    };
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x4200'0030ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &deviceVk,
+                                             /*contextId=*/30u, &globalVk);
+
+    VkFence unpooledFence = reinterpret_cast<VkFence>(0x4240'0001ULL);
+    VkFence pooledFence = reinterpret_cast<VkFence>(0x4240'0002ULL);
+    VkFence deferredFence = reinterpret_cast<VkFence>(0x4240'0003ULL);
+    VkFence unconsumedOpFence = reinterpret_cast<VkFence>(0x4240'0004ULL);
+    Boxed<VkFence> boxedUnpooled = new_boxed_non_dispatchable_VkFence(unpooledFence);
+    Boxed<VkFence> boxedPooled = new_boxed_non_dispatchable_VkFence(pooledFence);
+
+    peer.registerExternalFence(unboxedDevice, &deviceVk, unpooledFence, boxedUnpooled);
+    peer.registerExternalFence(unboxedDevice, &deviceVk, pooledFence, boxedPooled);
+    peer.destroyFence(unboxedDevice, &deviceVk, pooledFence);
+    delete_VkFence(boxedPooled);
+    peer.registerExternalFence(unboxedDevice, &deviceVk, deferredFence, Boxed<VkFence>{},
+                               /*pendingExportWaits=*/1u, /*recycleWhenExportWaitsDone=*/true);
+
+    // Also leave an unconsumed vkGetSemaphoreGOOGLE export holding a fenceLifetime deleter.
+    std::shared_ptr<void> unconsumedLifetime(reinterpret_cast<void*>(unconsumedOpFence),
+                                             [unboxedDevice, &deviceVk, unconsumedOpFence](void*) {
+                                                 deviceVk.vkDestroyFence(
+                                                     unboxedDevice, unconsumedOpFence, nullptr);
+                                             });
+    VkSemaphore sem = reinterpret_cast<VkSemaphore>(0x4240'0010ULL);
+    Boxed<VkSemaphore> boxedSem = new_boxed_non_dispatchable_VkSemaphore(sem);
+    std::promise<void> pendingOp;
+    DeviceOpWaitable pendingWaitable = pendingOp.get_future().share();
+    peer.registerSemaphoreWithLatestFence(unboxedDevice, &deviceVk, sem, boxedSem,
+                                          unconsumedOpFence, pendingWaitable, unconsumedLifetime);
+    ASSERT_EQ(VK_SUCCESS, peer.getSemaphoreGOOGLE(boxedDevice, sem, /*syncId=*/55ULL));
+    unconsumedLifetime.reset();
+    pendingOp.set_value();
+
+    peer.destroyDevice(boxedDevice);
+    sDestroyedFences = nullptr;
+
+    EXPECT_FALSE(peer.hasExportSemaphoreSync(unboxedDevice, 55ULL));
+    EXPECT_EQ(4u, destroyedFences.size());
+    EXPECT_EQ(1, std::count(destroyedFences.begin(), destroyedFences.end(), unpooledFence));
+    EXPECT_EQ(1, std::count(destroyedFences.begin(), destroyedFences.end(), pooledFence));
+    EXPECT_EQ(1, std::count(destroyedFences.begin(), destroyedFences.end(), deferredFence));
+    EXPECT_EQ(1, std::count(destroyedFences.begin(), destroyedFences.end(), unconsumedOpFence));
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest,
+     DestroyDeviceWaitsForConcurrentSyncThreadWaitAndFenceLifetime) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch globalVk = {};
+    VulkanDispatch deviceVk = {};
+
+    static std::atomic<bool> sDeviceDestroyed{false};
+    static std::atomic<bool> sUsedAfterDeviceDestroy{false};
+    static std::promise<void>* sEnteredWait = nullptr;
+    static std::shared_future<void>* sUnblockWait = nullptr;
+    sDeviceDestroyed.store(false);
+    sUsedAfterDeviceDestroy.store(false);
+
+    std::promise<void> enteredWait;
+    std::promise<void> unblockWaitPromise;
+    std::shared_future<void> unblockWait = unblockWaitPromise.get_future().share();
+    sEnteredWait = &enteredWait;
+    sUnblockWait = &unblockWait;
+    struct WaitCallbackResetGuard {
+        ~WaitCallbackResetGuard() {
+            sEnteredWait = nullptr;
+            sUnblockWait = nullptr;
+        }
+    } waitCallbackResetGuard;
+
+    globalVk.vkDestroyDevice = [](VkDevice, const VkAllocationCallbacks*) {
+        sDeviceDestroyed.store(true, std::memory_order_seq_cst);
+    };
+    deviceVk.vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
+    deviceVk.vkDestroyDescriptorSetLayout = [](VkDevice, VkDescriptorSetLayout,
+                                               const VkAllocationCallbacks*) {};
+    deviceVk.vkDestroyPipelineLayout = [](VkDevice, VkPipelineLayout,
+                                          const VkAllocationCallbacks*) {};
+    deviceVk.vkDestroySemaphore = [](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
+    deviceVk.vkCreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo*,
+                                    const VkAllocationCallbacks*,
+                                    VkSemaphore* pSemaphore) -> VkResult {
+        *pSemaphore = reinterpret_cast<VkSemaphore>(0x4250'0099ULL);
+        return VK_SUCCESS;
+    };
+    deviceVk.vkDestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {
+        if (sDeviceDestroyed.load(std::memory_order_seq_cst)) {
+            sUsedAfterDeviceDestroy.store(true, std::memory_order_seq_cst);
+        }
+    };
+    deviceVk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
+                                  uint64_t) -> VkResult {
+        if (sEnteredWait) {
+            sEnteredWait->set_value();
+            sEnteredWait = nullptr;
+        }
+        if (sUnblockWait) {
+            sUnblockWait->wait();
+        }
+        if (sDeviceDestroyed.load(std::memory_order_seq_cst)) {
+            sUsedAfterDeviceDestroy.store(true, std::memory_order_seq_cst);
+        }
+        return VK_SUCCESS;
+    };
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x4200'0040ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &deviceVk,
+                                             /*contextId=*/40u, &globalVk);
+
+    VkFence createdOpFence = reinterpret_cast<VkFence>(0x4250'0001ULL);
+    std::shared_ptr<void> fenceLifetime(
+        reinterpret_cast<void*>(createdOpFence), [unboxedDevice, &deviceVk, createdOpFence](void*) {
+            deviceVk.vkDestroyFence(unboxedDevice, createdOpFence, nullptr);
+        });
+    VkSemaphore sem = reinterpret_cast<VkSemaphore>(0x4250'0002ULL);
+    Boxed<VkSemaphore> boxedSem = new_boxed_non_dispatchable_VkSemaphore(sem);
+    std::promise<void> pendingOp;
+    DeviceOpWaitable pendingWaitable = pendingOp.get_future().share();
+    peer.registerSemaphoreWithLatestFence(unboxedDevice, &deviceVk, sem, boxedSem, createdOpFence,
+                                          pendingWaitable, fenceLifetime);
+
+    constexpr uint64_t kSyncId = 77ULL;
+    ASSERT_EQ(VK_SUCCESS, peer.getSemaphoreGOOGLE(boxedDevice, sem, kSyncId));
+    // Drop the test's copy so SyncThread holds the sole remaining fenceLifetime reference.
+    fenceLifetime.reset();
+    pendingOp.set_value();
+
+    auto waitFuture = std::async(std::launch::async, [&]() {
+        return peer.waitForFence(boxedDevice, Boxed<VkFence>::fromRaw(kSyncId), 1'000'000'000ULL);
+    });
+    bool unblockedWait = false;
+    struct UnblockWaitGuard {
+        std::promise<void>& promise;
+        bool& fulfilled;
+        ~UnblockWaitGuard() {
+            if (!fulfilled) {
+                promise.set_value();
+                fulfilled = true;
+            }
+        }
+    } unblockWaitGuard{unblockWaitPromise, unblockedWait};
+
+    ASSERT_EQ(std::future_status::ready,
+              enteredWait.get_future().wait_for(std::chrono::milliseconds(500)));
+
+    auto destroyFuture = std::async(std::launch::async, [&]() { peer.destroyDevice(boxedDevice); });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    unblockWaitPromise.set_value();
+    unblockedWait = true;
+
+    ASSERT_EQ(std::future_status::ready, waitFuture.wait_for(std::chrono::milliseconds(500)));
+    ASSERT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::milliseconds(500)));
+    EXPECT_TRUE(sDeviceDestroyed.load());
+    EXPECT_FALSE(sUsedAfterDeviceDestroy.load());
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest, DestroyDeviceWakesAndDrainsWaitingBoxedFence) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch globalVk = {};
+    VulkanDispatch deviceVk = {};
+
+    globalVk.vkDestroyDevice = [](VkDevice, const VkAllocationCallbacks*) {};
+    deviceVk.vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
+    deviceVk.vkDestroyDescriptorSetLayout = [](VkDevice, VkDescriptorSetLayout,
+                                               const VkAllocationCallbacks*) {};
+    deviceVk.vkDestroyPipelineLayout = [](VkDevice, VkPipelineLayout,
+                                          const VkAllocationCallbacks*) {};
+    deviceVk.vkDestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {};
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x4200'0050ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &deviceVk,
+                                             /*contextId=*/50u, &globalVk);
+
+    VkFence fence = reinterpret_cast<VkFence>(0x4260'0001ULL);
+    Boxed<VkFence> boxedFence = new_boxed_non_dispatchable_VkFence(fence);
+    peer.registerNotWaitableFence(unboxedDevice, &deviceVk, fence, boxedFence);
+
+    auto waitFuture = std::async(std::launch::async, [&]() {
+        return peer.waitForFence(boxedDevice, boxedFence, 5'000'000'000ULL);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (peer.activeAsyncDeviceWaits(unboxedDevice) == 0u &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(1u, peer.activeAsyncDeviceWaits(unboxedDevice));
+
+    peer.destroyDevice(boxedDevice);
+
+    ASSERT_EQ(std::future_status::ready, waitFuture.wait_for(std::chrono::milliseconds(500)));
+    EXPECT_EQ(VK_TIMEOUT, waitFuture.get());
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest,
+     IgnoresRecycledExternalFenceReusedBeforeSemaphoreExport) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch vk = {};
+    const VkFence kExpectedOrigFence = reinterpret_cast<VkFence>(0x4208'0000ULL);
+    vk.vkCreateFence = [](VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*,
+                          VkFence* pFence) -> VkResult {
+        *pFence = reinterpret_cast<VkFence>(0x4208'0000ULL);
+        return VK_SUCCESS;
+    };
+    vk.vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_SUCCESS; };
+    vk.vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult { return VK_SUCCESS; };
+    vk.vkCreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*,
+                              VkSemaphore* pSemaphore) -> VkResult {
+        *pSemaphore = reinterpret_cast<VkSemaphore>(0x4208'0099ULL);
+        return VK_SUCCESS;
+    };
+    vk.vkDestroySemaphore = [](VkDevice, VkSemaphore, const VkAllocationCallbacks*) {};
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x4200'0060ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &vk);
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &vk, /*contextId=*/60u);
+
+    Boxed<VkFence> boxedF1;
+    ASSERT_EQ(VK_SUCCESS, peer.createFence(boxedDevice, /*exportSyncFd=*/true, &boxedF1));
+    VkFence origFence = try_unbox_VkFence(boxedF1);
+    ASSERT_EQ(kExpectedOrigFence, origFence);
+
+    VkSemaphore sem = reinterpret_cast<VkSemaphore>(0x4208'0001ULL);
+    Boxed<VkSemaphore> boxedSem = new_boxed_non_dispatchable_VkSemaphore(sem);
+    std::promise<void> pendingOp;
+    DeviceOpWaitable pendingWaitable = pendingOp.get_future().share();
+    peer.registerSemaphoreWithLatestFence(unboxedDevice, &vk, sem, boxedSem, origFence,
+                                          pendingWaitable);
+
+    // Destroy F1 (moves origFence to externalFencePool), then create external fence F2 which pops
+    // and resets the same origFence handle before vkGetSemaphoreGOOGLE runs.
+    peer.destroyFence(unboxedDevice, &vk, origFence);
+    Boxed<VkFence> boxedF2;
+    ASSERT_EQ(VK_SUCCESS, peer.createFence(boxedDevice, /*exportSyncFd=*/true, &boxedF2));
+    ASSERT_EQ(origFence, try_unbox_VkFence(boxedF2));
+
+    constexpr uint64_t kSyncId = 600ULL;
+    EXPECT_EQ(VK_SUCCESS, peer.getSemaphoreGOOGLE(boxedDevice, sem, kSyncId));
+    auto snap = peer.getExportFenceSnapshot(origFence);
+    ASSERT_TRUE(snap.exists);
+    EXPECT_EQ(0u, snap.pendingExportWaits);
+    EXPECT_FALSE(snap.recycleWhenExportWaitsDone);
+    EXPECT_FALSE(peer.hasExportSemaphoreSync(unboxedDevice, kSyncId));
+
+    pendingOp.set_value();
+    peer.clearDeviceAndFenceInfo(unboxedDevice);
+    delete_VkSemaphore(boxedSem);
+    delete_VkFence(boxedF1);
+    delete_VkFence(boxedF2);
+    delete_VkDevice(boxedDevice);
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest, RejectsCrossDeviceSemaphoreExport) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch vk = {};
+    static std::vector<VkSemaphore>* sDestroyedSemaphores = nullptr;
+    std::vector<VkSemaphore> destroyedSemaphores;
+    sDestroyedSemaphores = &destroyedSemaphores;
+    const VkSemaphore kReplacementSem = reinterpret_cast<VkSemaphore>(0x4209'0099ULL);
+
+    vk.vkCreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*,
+                              VkSemaphore* pSemaphore) -> VkResult {
+        *pSemaphore = reinterpret_cast<VkSemaphore>(0x4209'0099ULL);
+        return VK_SUCCESS;
+    };
+    vk.vkDestroySemaphore = [](VkDevice, VkSemaphore sem, const VkAllocationCallbacks*) {
+        if (sDestroyedSemaphores) {
+            sDestroyedSemaphores->push_back(sem);
+        }
+    };
+
+    VkDevice devA = reinterpret_cast<VkDevice>(0x4200'0071ULL);
+    VkDevice devB = reinterpret_cast<VkDevice>(0x4200'0072ULL);
+    Boxed<VkDevice> boxedDevA = new_boxed_VkDevice(devA, &vk);
+    Boxed<VkDevice> boxedDevB = new_boxed_VkDevice(devB, &vk);
+    peer.registerDeviceWithExternalFencePool(devA, boxedDevA, &vk, /*contextId=*/71u);
+    peer.registerDeviceWithExternalFencePool(devB, boxedDevB, &vk, /*contextId=*/72u);
+
+    VkFence fenceA = reinterpret_cast<VkFence>(0x4209'0001ULL);
+    Boxed<VkFence> boxedFenceA = new_boxed_non_dispatchable_VkFence(fenceA);
+    VkSemaphore semA = reinterpret_cast<VkSemaphore>(0x4209'0002ULL);
+    Boxed<VkSemaphore> boxedSemA = new_boxed_non_dispatchable_VkSemaphore(semA);
+    std::promise<void> pendingOp;
+    DeviceOpWaitable pendingWaitable = pendingOp.get_future().share();
+    peer.registerExternalFence(devA, &vk, fenceA, boxedFenceA);
+    peer.registerSemaphoreWithLatestFence(devA, &vk, semA, boxedSemA, fenceA, pendingWaitable);
+
+    constexpr uint64_t kSyncId = 700ULL;
+    EXPECT_EQ(VK_ERROR_INVALID_EXTERNAL_HANDLE, peer.getSemaphoreGOOGLE(boxedDevB, semA, kSyncId));
+    sDestroyedSemaphores = nullptr;
+
+    EXPECT_EQ(0, std::count(destroyedSemaphores.begin(), destroyedSemaphores.end(), semA));
+    EXPECT_EQ(1,
+              std::count(destroyedSemaphores.begin(), destroyedSemaphores.end(), kReplacementSem));
+    EXPECT_FALSE(peer.hasExportSemaphoreSync(devB, kSyncId));
+    EXPECT_EQ(0u, peer.getExportFenceSnapshot(fenceA).pendingExportWaits);
+
+    pendingOp.set_value();
+    peer.clearDeviceAndFenceInfo(devA);
+    peer.clearDeviceAndFenceInfo(devB);
+    delete_VkSemaphore(boxedSemA);
+    delete_VkFence(boxedFenceA);
+    delete_VkDevice(boxedDevA);
+    delete_VkDevice(boxedDevB);
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest, ClearLockedClearsExportedSemaphoreSyncs) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch vk = {};
+    VkDevice dev = reinterpret_cast<VkDevice>(0x4200'0080ULL);
+    Boxed<VkDevice> boxedDev = new_boxed_VkDevice(dev, &vk);
+    peer.registerDeviceWithExternalFencePool(dev, boxedDev, &vk, /*contextId=*/80u);
+
+    VkFence origFence = reinterpret_cast<VkFence>(0x420a'0001ULL);
+    constexpr uint64_t kSyncId = 88ULL;
+    peer.registerExportSemaphoreSync(dev, &vk, kSyncId, origFence, /*contextId=*/80u);
+    ASSERT_TRUE(peer.hasExportSemaphoreSync(dev, kSyncId));
+
+    peer.clearAll();
+    EXPECT_FALSE(peer.hasExportSemaphoreSync(dev, kSyncId));
+}
+
+TEST(VkDecoderGlobalStateExportFenceRecycleTest, WaitForFenceRejectsUnboxedRawDeviceHandle) {
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch vk = {};
+    vk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) -> VkResult {
+        return VK_SUCCESS;
+    };
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x4200'0090ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &vk);
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &vk, /*contextId=*/90u);
+
+    VkFence origFence = reinterpret_cast<VkFence>(0x420b'0001ULL);
+    constexpr uint64_t kSyncId = 99ULL;
+    peer.registerExportSemaphoreSync(unboxedDevice, &vk, kSyncId, origFence, /*contextId=*/90u);
+    ASSERT_TRUE(peer.hasExportSemaphoreSync(unboxedDevice, kSyncId));
+
+    EXPECT_EQ(VK_SUCCESS, peer.waitForFence(Boxed<VkDevice>::fromRaw(0x4200'0090ULL),
+                                            Boxed<VkFence>::fromRaw(kSyncId), 1'000'000ULL));
+    EXPECT_TRUE(peer.hasExportSemaphoreSync(unboxedDevice, kSyncId));
+
+    EXPECT_EQ(VK_SUCCESS,
+              peer.waitForFence(boxedDevice, Boxed<VkFence>::fromRaw(kSyncId), 1'000'000ULL));
+    EXPECT_FALSE(peer.hasExportSemaphoreSync(unboxedDevice, kSyncId));
+
+    peer.clearDeviceAndFenceInfo(unboxedDevice);
+    delete_VkDevice(boxedDevice);
+}
+
+TEST(VkDecoderAsyncResetsTest, DecodesReplyLessResetOpcodes) {
+    VkDecoderGlobalStateTestPeer peer;
+    peer.setVulkanQueueSubmitWithCommands(true);
+
+    static VkFence lastResetFence = VK_NULL_HANDLE;
+    static VkCommandPool lastResetCmdPool = VK_NULL_HANDLE;
+    static VkCommandPoolResetFlags lastResetCmdPoolFlags = 0;
+    static VkDescriptorPool lastResetDescPool = VK_NULL_HANDLE;
+    static VkDescriptorPoolResetFlags lastResetDescPoolFlags = 0;
+    static VkEvent lastResetEvent = VK_NULL_HANDLE;
+    lastResetFence = VK_NULL_HANDLE;
+    lastResetCmdPool = VK_NULL_HANDLE;
+    lastResetCmdPoolFlags = 0;
+    lastResetDescPool = VK_NULL_HANDLE;
+    lastResetDescPoolFlags = 0;
+    lastResetEvent = VK_NULL_HANDLE;
+
+    VulkanDispatch vk = {};
+    vk.vkResetFences = [](VkDevice, uint32_t count, const VkFence* pFences) -> VkResult {
+        if (count == 1) {
+            lastResetFence = pFences[0];
+        }
+        return VK_SUCCESS;
+    };
+    vk.vkResetCommandPool = [](VkDevice, VkCommandPool pool,
+                               VkCommandPoolResetFlags flags) -> VkResult {
+        lastResetCmdPool = pool;
+        lastResetCmdPoolFlags = flags;
+        return VK_SUCCESS;
+    };
+    vk.vkResetDescriptorPool = [](VkDevice, VkDescriptorPool pool,
+                                  VkDescriptorPoolResetFlags flags) -> VkResult {
+        lastResetDescPool = pool;
+        lastResetDescPoolFlags = flags;
+        return VK_SUCCESS;
+    };
+    vk.vkResetEvent = [](VkDevice, VkEvent event) -> VkResult {
+        lastResetEvent = event;
+        return VK_SUCCESS;
+    };
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0x5200'0001ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &vk);
+    peer.registerDeviceWithExternalFencePool(unboxedDevice, boxedDevice, &vk);
+    VkFence unboxedFence = reinterpret_cast<VkFence>(0x5200'0010ULL);
+    Boxed<VkFence> boxedFence = new_boxed_non_dispatchable_VkFence(unboxedFence);
+    peer.registerFence(unboxedDevice, &vk, unboxedFence, boxedFence);
+    VkCommandPool unboxedCmdPool = reinterpret_cast<VkCommandPool>(0x5200'0020ULL);
+    Boxed<VkCommandPool> boxedCmdPool = new_boxed_non_dispatchable_VkCommandPool(unboxedCmdPool);
+    VkDescriptorPool unboxedDescPool = reinterpret_cast<VkDescriptorPool>(0x5200'0030ULL);
+    Boxed<VkDescriptorPool> boxedDescPool =
+        new_boxed_non_dispatchable_VkDescriptorPool(unboxedDescPool);
+    VkEvent unboxedEvent = reinterpret_cast<VkEvent>(0x5200'0040ULL);
+    Boxed<VkEvent> boxedEvent = new_boxed_non_dispatchable_VkEvent(unboxedEvent);
+
+    auto resources = ProcessResources::create();
+    ASSERT_NE(nullptr, resources);
+    std::atomic<uint32_t>* seqnoPtr = resources->getSequenceNumberPtr();
+    ASSERT_NE(nullptr, seqnoPtr);
+
+    auto appendBytes = [](std::vector<uint8_t>& buf, const void* src, size_t n) {
+        const auto* bytes = static_cast<const uint8_t*>(src);
+        buf.insert(buf.end(), bytes, bytes + n);
+    };
+    auto appendVal = [&](std::vector<uint8_t>& buf, auto val) {
+        appendBytes(buf, &val, sizeof(val));
+    };
+
+    std::vector<uint8_t> streamBuf;
+    const uint64_t devRaw = boxedDevice.toRaw();
+
+    // 1. OP_vkResetFencesAsyncGOOGLE (seqno 1)
+    {
+        const uint32_t opcode = OP_vkResetFencesAsyncGOOGLE;
+        const uint32_t packetLen = 4 + 4 + 4 + 8 + 4 + 8;
+        const uint32_t seqno = 1;
+        const uint32_t fenceCount = 1;
+        const uint64_t fenceRaw = boxedFence.toRaw();
+        appendVal(streamBuf, opcode);
+        appendVal(streamBuf, packetLen);
+        appendVal(streamBuf, seqno);
+        appendVal(streamBuf, devRaw);
+        appendVal(streamBuf, fenceCount);
+        appendVal(streamBuf, fenceRaw);
+    }
+
+    // 2. OP_vkResetCommandPoolAsyncGOOGLE (seqno 2)
+    {
+        const uint32_t opcode = OP_vkResetCommandPoolAsyncGOOGLE;
+        const uint32_t packetLen = 4 + 4 + 4 + 8 + 8 + 4;
+        const uint32_t seqno = 2;
+        const uint64_t poolRaw = boxedCmdPool.toRaw();
+        const VkCommandPoolResetFlags flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
+        appendVal(streamBuf, opcode);
+        appendVal(streamBuf, packetLen);
+        appendVal(streamBuf, seqno);
+        appendVal(streamBuf, devRaw);
+        appendVal(streamBuf, poolRaw);
+        appendVal(streamBuf, flags);
+    }
+
+    // 3. OP_vkResetDescriptorPoolAsyncGOOGLE (seqno 3)
+    {
+        const uint32_t opcode = OP_vkResetDescriptorPoolAsyncGOOGLE;
+        const uint32_t packetLen = 4 + 4 + 4 + 8 + 8 + 4;
+        const uint32_t seqno = 3;
+        const uint64_t poolRaw = boxedDescPool.toRaw();
+        const VkDescriptorPoolResetFlags flags = 0;
+        appendVal(streamBuf, opcode);
+        appendVal(streamBuf, packetLen);
+        appendVal(streamBuf, seqno);
+        appendVal(streamBuf, devRaw);
+        appendVal(streamBuf, poolRaw);
+        appendVal(streamBuf, flags);
+    }
+
+    // 4. OP_vkResetEventAsyncGOOGLE (seqno 4)
+    {
+        const uint32_t opcode = OP_vkResetEventAsyncGOOGLE;
+        const uint32_t packetLen = 4 + 4 + 4 + 8 + 8;
+        const uint32_t seqno = 4;
+        const uint64_t eventRaw = boxedEvent.toRaw();
+        appendVal(streamBuf, opcode);
+        appendVal(streamBuf, packetLen);
+        appendVal(streamBuf, seqno);
+        appendVal(streamBuf, devRaw);
+        appendVal(streamBuf, eventRaw);
+    }
+
+    VkDecoder decoder;
+    TrivialStream trivialStream;
+    GfxApiLogger logger;
+    std::atomic<bool> shouldExit{false};
+    VkDecoderContext context = {
+        .processName = "async-resets-test",
+        .gfxApiLogger = &logger,
+        .shouldExit = &shouldExit,
+    };
+    const size_t consumed = decoder.decode(streamBuf.data(), streamBuf.size(), &trivialStream,
+                                           resources.get(), context);
+    EXPECT_EQ(streamBuf.size(), consumed);
+    EXPECT_EQ(4u, seqnoPtr->load());
+    EXPECT_EQ(unboxedFence, lastResetFence);
+    EXPECT_EQ(unboxedCmdPool, lastResetCmdPool);
+    EXPECT_EQ(VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT, lastResetCmdPoolFlags);
+    EXPECT_EQ(unboxedDescPool, lastResetDescPool);
+    EXPECT_EQ(0u, lastResetDescPoolFlags);
+    EXPECT_EQ(unboxedEvent, lastResetEvent);
+
+    peer.clearDeviceAndFenceInfo(unboxedDevice);
+    delete_VkEvent(boxedEvent);
+    delete_VkDescriptorPool(boxedDescPool);
+    delete_VkCommandPool(boxedCmdPool);
+    delete_VkFence(boxedFence);
+    delete_VkDevice(boxedDevice);
 }
 
 }  // namespace

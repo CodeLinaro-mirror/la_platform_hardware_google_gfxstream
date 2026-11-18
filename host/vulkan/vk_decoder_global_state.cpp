@@ -406,6 +406,8 @@ class VkDecoderGlobalState::Impl {
         mFramebufferInfo.clear();
         mSemaphoreInfo.clear();
         mFenceInfo.clear();
+        mExportedSemaphoreSyncs.clear();
+        mNextFenceGeneration = 0;
 #ifdef _WIN32
         mSemaphoreId = 1;
         mExternalSemaphoresById.clear();
@@ -423,7 +425,9 @@ class VkDecoderGlobalState::Impl {
 
     bool vkCleanupEnabled() const { return mVkCleanupEnabled; }
 
-    const gfxstream::host::FeatureSet& getFeatures() const { return m_vkEmulation->getFeatures(); }
+    const gfxstream::host::FeatureSet& getFeatures() const {
+        return m_vkEmulation ? m_vkEmulation->getFeatures() : mTestFeatures;
+    }
 
     void loadEvents(gfxstream::Stream* stream) REQUIRES(mMutex) {
         const uint32_t sz = stream->getBe32();
@@ -3595,19 +3599,20 @@ class VkDecoderGlobalState::Impl {
         delete_VkDevice(deviceInfo.boxed);
     }
 
-    void destroyDeviceLocked(VkDevice device) REQUIRES(mMutex) {
-        auto deviceInfoIt = mDeviceInfo.find(device);
-        if (deviceInfoIt == mDeviceInfo.end()) {
-            GFXSTREAM_WARNING("Could not find device:%p to destroy", device);
-            return;
+    void destroyDevice(VkDevice device) EXCLUDES(mMutex) {
+        InstanceObjects::DeviceObjects deviceObjects;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto deviceInfoIt = mDeviceInfo.find(device);
+            if (deviceInfoIt == mDeviceInfo.end()) {
+                GFXSTREAM_WARNING("Could not find device:%p to destroy", device);
+                return;
+            }
+            deviceObjects.device = mDeviceInfo.extract(deviceInfoIt);
+            extractDeviceAndDependenciesLocked(device, deviceObjects);
         }
 
-        InstanceObjects::DeviceObjects deviceObjects;
-        deviceObjects.device = mDeviceInfo.extract(deviceInfoIt);
-        extractDeviceAndDependenciesLocked(device, deviceObjects);
         destroyDeviceObjects(deviceObjects);
-
-        mDeviceInfo.erase(device);
     }
 
     void on_vkDestroyDevice(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
@@ -3616,9 +3621,7 @@ class VkDecoderGlobalState::Impl {
 
         processDelayedRemovesForDevice(device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
-
-        destroyDeviceLocked(device);
+        destroyDevice(device);
     }
 
     VkResult on_vkCreateBuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
@@ -4936,7 +4939,6 @@ class VkDecoderGlobalState::Impl {
             vk_find_struct<VkExportFenceCreateInfo>(&localCreateInfo);
         bool exportSyncFd = exportFenceInfoPtr && (exportFenceInfoPtr->handleTypes &
                                                    VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT);
-        bool fenceReused = false;
 
         *pFence = VK_NULL_HANDLE;
 
@@ -4944,31 +4946,38 @@ class VkDecoderGlobalState::Impl {
             // Remove VkExportFenceCreateInfo, since host doesn't need to create
             // an exportable fence in this case
             vk_struct_chain_remove(exportFenceInfoPtr, &localCreateInfo);
-            {
-                std::lock_guard<std::mutex> lock(mMutex);
-                auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
-                if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
-                *pFence = deviceInfo->externalFencePool->pop(&localCreateInfo);
-            }
-            if (*pFence != VK_NULL_HANDLE) {
-                fenceReused = true;
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+            if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            VkFence reused = deviceInfo->externalFencePool->pop(&localCreateInfo);
+            if (reused != VK_NULL_HANDLE) {
+                auto& fenceInfo = mFenceInfo[reused];
+                fenceInfo.device = device;
+                fenceInfo.vk = vk;
+                fenceInfo.boxed = new_boxed_non_dispatchable_VkFence(reused);
+                *pFence = fenceInfo.boxed.value();
+                fenceInfo.external = true;
+                fenceInfo.generation = ++mNextFenceGeneration;
+                fenceInfo.pendingExportWaits = 0;
+                fenceInfo.recycleWhenExportWaitsDone = false;
+                fenceInfo.latestUse.reset();
+                fenceInfo.state = (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT)
+                                      ? FenceInfo::State::kWaitable
+                                      : FenceInfo::State::kNotWaitable;
+                return VK_SUCCESS;
             }
         }
 
-        if (*pFence == VK_NULL_HANDLE) {
-            VkResult res = vk->vkCreateFence(device, &localCreateInfo, nullptr, pFence);
-            if (res != VK_SUCCESS) {
-                return res;
-            }
+        VkResult res = vk->vkCreateFence(device, &localCreateInfo, nullptr, pFence);
+        if (res != VK_SUCCESS) {
+            return res;
         }
 
         {
             std::lock_guard<std::mutex> lock(mMutex);
 
             // Create FenceInfo for *pFence.
-            if (!fenceReused) {
-                VALIDATE_NEW_HANDLE_INFO_ENTRY(mFenceInfo, *pFence);
-            }
+            VALIDATE_NEW_HANDLE_INFO_ENTRY(mFenceInfo, *pFence);
             auto& fenceInfo = mFenceInfo[*pFence];
             fenceInfo.device = device;
             fenceInfo.vk = vk;
@@ -4976,6 +4985,10 @@ class VkDecoderGlobalState::Impl {
             fenceInfo.boxed = new_boxed_non_dispatchable_VkFence(*pFence);
             *pFence = fenceInfo.boxed.value();
             fenceInfo.external = exportSyncFd;
+            fenceInfo.generation = ++mNextFenceGeneration;
+            fenceInfo.pendingExportWaits = 0;
+            fenceInfo.recycleWhenExportWaitsDone = false;
+            fenceInfo.latestUse.reset();
 
             if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT) {
                 fenceInfo.state = FenceInfo::State::kWaitable;
@@ -5050,6 +5063,7 @@ class VkDecoderGlobalState::Impl {
                     // Reset all fences' states to kNotWaitable.
                     cleanedFences.push_back(fence);
                     fenceInfo.state = FenceInfo::State::kNotWaitable;
+                    fenceInfo.generation = ++mNextFenceGeneration;
                 }
             }
         }
@@ -5107,7 +5121,6 @@ class VkDecoderGlobalState::Impl {
             if (replacement == VK_NULL_HANDLE) {
                 VK_CHECK(vk->vkCreateFence(device, &createInfo, 0, &replacement));
             }
-            deviceInfo->externalFencePool->add(fence);
 
             {
                 auto boxed_fence = unboxed_to_boxed_non_dispatchable_VkFence(fence);
@@ -5118,9 +5131,19 @@ class VkDecoderGlobalState::Impl {
                 fenceInfo.vk = vk;
                 fenceInfo.boxed = Boxed<VkFence>(boxed_fence);
                 fenceInfo.external = true;
+                fenceInfo.generation = ++mNextFenceGeneration;
                 fenceInfo.state = FenceInfo::State::kNotWaitable;
+                fenceInfo.pendingExportWaits = 0;
+                fenceInfo.recycleWhenExportWaitsDone = false;
+                fenceInfo.latestUse.reset();
+            }
 
-                mFenceInfo[fence].boxed = {};
+            auto& oldFenceInfo = mFenceInfo[fence];
+            oldFenceInfo.boxed = {};
+            if (oldFenceInfo.pendingExportWaits > 0) {
+                oldFenceInfo.recycleWhenExportWaitsDone = true;
+            } else {
+                deviceInfo->externalFencePool->add(fence);
             }
         }
 
@@ -5208,8 +5231,8 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
 
         if (!m_vkEmulation || !m_vkEmulation->getFeatures().VulkanExternalSync.enabled()) {
-            VkFence syncFence = reinterpret_cast<VkFence>(syncId);
-            if (syncFence == VK_NULL_HANDLE) {
+            if (syncId == 0 ||
+                BoxedHandleManager::Store::EM::getHandleType(syncId) == Tag_VkFence) {
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
 
@@ -5237,11 +5260,19 @@ class VkDecoderGlobalState::Impl {
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
             auto& semaphoreInfo = semaphoreInfoIt->second;
+            if (semaphoreInfo.device != device) {
+                vk->vkDestroySemaphore(device, replacement, nullptr);
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
             if (semaphoreInfo.isTimelineSemaphore) {
                 vk->vkDestroySemaphore(device, replacement, nullptr);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
-            if (mFenceInfo.find(syncFence) != mFenceInfo.end()) {
+            const ExportedSemaphoreSyncKey syncKey{
+                .device = device,
+                .syncId = syncId,
+            };
+            if (mExportedSemaphoreSyncs.find(syncKey) != mExportedSemaphoreSyncs.end()) {
                 vk->vkDestroySemaphore(device, replacement, nullptr);
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
@@ -5250,16 +5281,25 @@ class VkDecoderGlobalState::Impl {
                 semaphoreInfo.latestFence != VK_NULL_HANDLE) {
                 std::shared_ptr<void> fenceLifetime = semaphoreInfo.latestFenceLifetime.lock();
                 auto* origFenceInfo = gfxstream::base::find(mFenceInfo, semaphoreInfo.latestFence);
-                if (origFenceInfo) {
+                const bool validOrigFence =
+                    origFenceInfo != nullptr && origFenceInfo->device == device &&
+                    origFenceInfo->generation == semaphoreInfo.latestFenceGeneration;
+                if (validOrigFence) {
                     origFenceInfo->external = true;
+                    origFenceInfo->pendingExportWaits++;
+                    if (deviceInfo->externalFencePool &&
+                        deviceInfo->externalFencePool->remove(semaphoreInfo.latestFence)) {
+                        origFenceInfo->recycleWhenExportWaitsDone = true;
+                    }
                 }
-                if (fenceLifetime || origFenceInfo) {
-                    auto& syncFenceInfo = mFenceInfo[syncFence];
-                    syncFenceInfo.device = device;
-                    syncFenceInfo.vk = vk;
-                    syncFenceInfo.state = FenceInfo::State::kWaitable;
-                    syncFenceInfo.underlying = semaphoreInfo.latestFence;
-                    syncFenceInfo.fenceLifetime = std::move(fenceLifetime);
+                if (fenceLifetime || validOrigFence) {
+                    auto& syncInfo = mExportedSemaphoreSyncs[syncKey];
+                    syncInfo.device = device;
+                    syncInfo.contextId = deviceInfo->virtioGpuContextId.value_or(0);
+                    syncInfo.vk = vk;
+                    syncInfo.underlying = semaphoreInfo.latestFence;
+                    syncInfo.fenceLifetime = std::move(fenceLifetime);
+                    syncInfo.tracksOrigFenceWait = validOrigFence;
                 }
             }
 
@@ -5380,18 +5420,67 @@ class VkDecoderGlobalState::Impl {
         return renderThreadInfo->m_processResources;
     }
 
-    template <typename WaitFn>
-    VkResult waitWithProcessDeathCheck(uint64_t timeoutNs, WaitFn&& waitFn) {
-        constexpr uint64_t kStepTimeoutNs = 1ULL * 1000ULL * 1000ULL * 1000ULL;  // 1s
+    class ScopedAsyncDeviceOp {
+       public:
+        ScopedAsyncDeviceOp() = default;
+        explicit ScopedAsyncDeviceOp(std::shared_ptr<AsyncDeviceWaitState> state)
+            : mState(std::move(state)) {
+            if (mState) {
+                std::lock_guard<std::mutex> lock(mState->mutex);
+                mState->activeOps++;
+            }
+        }
+        ScopedAsyncDeviceOp(const ScopedAsyncDeviceOp&) = delete;
+        ScopedAsyncDeviceOp& operator=(const ScopedAsyncDeviceOp&) = delete;
+        ScopedAsyncDeviceOp(ScopedAsyncDeviceOp&& other) noexcept
+            : mState(std::move(other.mState)) {}
+        ScopedAsyncDeviceOp& operator=(ScopedAsyncDeviceOp&& other) noexcept {
+            if (this != &other) {
+                reset();
+                mState = std::move(other.mState);
+            }
+            return *this;
+        }
+        ~ScopedAsyncDeviceOp() { reset(); }
 
+        void reset() {
+            if (!mState) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mState->mutex);
+                if (--mState->activeOps == 0) {
+                    mState->cv.notify_all();
+                }
+            }
+            mState.reset();
+        }
+
+        bool hasState() const { return mState != nullptr; }
+
+        bool isClosing() const {
+            if (!mState) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(mState->mutex);
+            return mState->closing;
+        }
+
+       private:
+        std::shared_ptr<AsyncDeviceWaitState> mState;
+    };
+
+    template <typename WaitFn, typename AbortFn>
+    VkResult waitWithProcessDeathCheck(uint64_t timeoutNs, WaitFn&& waitFn, AbortFn&& shouldAbort,
+                                       uint64_t stepSliceNs = 1ULL * 1000ULL * 1000ULL * 1000ULL) {
         std::shared_ptr<const ProcessResources> processResources = getCurrentProcessResources();
         uint64_t remainingTimeoutNs = timeoutNs;
         auto lastTime = std::chrono::steady_clock::now();
         while (true) {
-            if (processResources && processResources->isGuestProcessDead()) {
+            if (shouldAbort() || (processResources && processResources->isGuestProcessDead())) {
                 return VK_TIMEOUT;
             }
-            const uint64_t stepTimeoutNs = std::min(remainingTimeoutNs, kStepTimeoutNs);
+            const uint64_t stepTimeoutNs = std::min(remainingTimeoutNs, stepSliceNs);
             VkResult result = waitFn(stepTimeoutNs);
             if (result != VK_TIMEOUT) {
                 return result;
@@ -5410,6 +5499,12 @@ class VkDecoderGlobalState::Impl {
                 remainingTimeoutNs -= elapsedNs;
             }
         }
+    }
+
+    template <typename WaitFn>
+    VkResult waitWithProcessDeathCheck(uint64_t timeoutNs, WaitFn&& waitFn) {
+        return waitWithProcessDeathCheck(timeoutNs, std::forward<WaitFn>(waitFn),
+                                         [] { return false; });
     }
 
     VkResult on_vkWaitSemaphores(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
@@ -5601,18 +5696,21 @@ class VkDecoderGlobalState::Impl {
                                                      bool allowExternalFenceRecycling) {
         fenceInfo.boxed = {};
 
-        if (fenceInfo.underlying != VK_NULL_HANDLE) {
-            fenceInfo.fenceLifetime.reset();
-            return DestroyFenceStatus::kDestroyed;
-        }
-
-        // External fences are just slated for recycling. This addresses known
-        // behavior where the guest might destroy the fence prematurely. b/228221208
+        // External fences are just slated for recycling unless the owning device is
+        // being destroyed (`!allowExternalFenceRecycling`), in which case any pooled
+        // entry must be removed so the host VkFence is destroyed once. b/228221208
         if (fenceInfo.external) {
             if (allowExternalFenceRecycling) {
-                deviceInfo.externalFencePool->add(fence);
+                if (fenceInfo.pendingExportWaits > 0) {
+                    fenceInfo.recycleWhenExportWaitsDone = true;
+                } else {
+                    deviceInfo.externalFencePool->add(fence);
+                }
+                return DestroyFenceStatus::kRecycled;
             }
-            return DestroyFenceStatus::kRecycled;
+            if (deviceInfo.externalFencePool) {
+                deviceInfo.externalFencePool->remove(fence);
+            }
         }
 
         if (!deviceInfo.deviceOpTracker) {
@@ -5627,6 +5725,21 @@ class VkDecoderGlobalState::Impl {
         }
 
         return DestroyFenceStatus::kDestroyed;
+    }
+
+    void releaseOrigFenceExportWaitLocked(VkDevice device, VkFence origFence) REQUIRES(mMutex) {
+        auto* origInfo = gfxstream::base::find(mFenceInfo, origFence);
+        if (!origInfo || origInfo->pendingExportWaits == 0) {
+            return;
+        }
+        if (--origInfo->pendingExportWaits > 0 || !origInfo->recycleWhenExportWaitsDone) {
+            return;
+        }
+        origInfo->recycleWhenExportWaitsDone = false;
+        if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device);
+            devInfo && devInfo->externalFencePool) {
+            devInfo->externalFencePool->add(origFence);
+        }
     }
 
     void destroyFenceLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkFence fence,
@@ -5647,9 +5760,8 @@ class VkDecoderGlobalState::Impl {
         }
         auto& deviceInfo = deviceInfoIt->second;
 
-        auto destroyStatus =
-            destroyFenceWithExclusiveInfo(device, deviceDispatch, deviceInfo, fence, fenceInfo,
-                                          /*allowExternalFenceRecycling=*/true);
+        auto destroyStatus = destroyFenceWithExclusiveInfo(
+            device, deviceDispatch, deviceInfo, fence, fenceInfo, allowExternalFenceRecycling);
         if (destroyStatus == DestroyFenceStatus::kDestroyed) {
             mFenceInfo.erase(fenceInfoIt);
         }
@@ -9016,8 +9128,13 @@ class VkDecoderGlobalState::Impl {
         if (semaphore != VK_NULL_HANDLE) {
             auto semaphoreInfo = gfxstream::base::find(mSemaphoreInfo, semaphore);
             if (semaphoreInfo != nullptr) {
+                auto* submittedFenceInfo = (usedFence != VK_NULL_HANDLE)
+                                               ? gfxstream::base::find(mFenceInfo, usedFence)
+                                               : nullptr;
                 semaphoreInfo->latestUse = aniCompletedWaitable;
                 semaphoreInfo->latestFence = usedFence;
+                semaphoreInfo->latestFenceGeneration =
+                    submittedFenceInfo ? submittedFenceInfo->generation : 0;
                 semaphoreInfo->latestFenceLifetime = aniFenceLifetime;
                 // From https://source.android.com/docs/core/graphics/implement-vulkan#acquire_image
                 //
@@ -9889,6 +10006,12 @@ class VkDecoderGlobalState::Impl {
                     }
                 }
             }
+            uint64_t usedFenceGeneration = 0;
+            if (usedFence != VK_NULL_HANDLE) {
+                if (auto* submittedFenceInfo = gfxstream::base::find(mFenceInfo, usedFence)) {
+                    usedFenceGeneration = submittedFenceInfo->generation;
+                }
+            }
             // Update latestUse for all wait/signal semaphores, to ensure that they
             // are never asynchronously destroyed before the queue submissions referencing
             // them have completed
@@ -9906,6 +10029,7 @@ class VkDecoderGlobalState::Impl {
                     if (semaphoreInfo) {
                         semaphoreInfo->latestUse = queueCompletedWaitable;
                         semaphoreInfo->latestFence = usedFence;
+                        semaphoreInfo->latestFenceGeneration = usedFenceGeneration;
                         semaphoreInfo->latestFenceLifetime = queueFenceLifetime;
                     }
                 }
@@ -11946,9 +12070,17 @@ class VkDecoderGlobalState::Impl {
     }
 
     VkResult waitForFences(VkDevice unboxed_device, VulkanDispatch* vk, uint32_t fenceCount,
-                           const VkFence* pFences, VkBool32 waitAll, uint64_t timeout, bool checkWaitState) {
+                           const VkFence* pFences, VkBool32 waitAll, uint64_t timeout,
+                           bool checkWaitState, ScopedAsyncDeviceOp asyncOp = {}) {
         if (!fenceCount) {
             return VK_SUCCESS;
+        }
+
+        if (!asyncOp.hasState()) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (auto* devInfo = gfxstream::base::find(mDeviceInfo, unboxed_device)) {
+                asyncOp = ScopedAsyncDeviceOp(devInfo->asyncWaitState);
+            }
         }
 
         const auto startTime = std::chrono::steady_clock::now();
@@ -11961,6 +12093,9 @@ class VkDecoderGlobalState::Impl {
                     std::lock_guard<std::mutex> lock(mMutex);
                     auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
                     if (!fenceInfo) {
+                        if (asyncOp.isClosing()) {
+                            return VK_TIMEOUT;
+                        }
                         GFXSTREAM_ERROR("%s: Invalid fence information! (%p)", __func__, fence);
                         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
                     }
@@ -11988,12 +12123,14 @@ class VkDecoderGlobalState::Impl {
 
                 // Current implementation does not respect waitAll here.
                 if (checkWaitState) {
+                    bool fenceRemoved = false;
                     std::unique_lock<std::mutex> lock(*fenceMutex);
-                    cv->wait(lock, [this, fence] {
+                    cv->wait(lock, [this, fence, &fenceRemoved] {
                         std::lock_guard<std::mutex> lock(mMutex);
                         auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
                         if (!fenceInfo) {
-                            GFXSTREAM_FATAL("Fence was destroyed while waiting.");
+                            fenceRemoved = true;
+                            return true;
                         }
 
                         // Block vkWaitForFences calls until the fence is waitable
@@ -12005,6 +12142,9 @@ class VkDecoderGlobalState::Impl {
                         fenceInfo->state = FenceInfo::State::kWaiting;
                         return true;
                     });
+                    if (fenceRemoved) {
+                        return VK_TIMEOUT;
+                    }
                 }
             }
         }
@@ -12013,16 +12153,21 @@ class VkDecoderGlobalState::Impl {
         const uint64_t timePassed = std::chrono::nanoseconds(endTime - startTime).count();
         const uint64_t timeoutLeft =
             (timeout == UINT64_MAX) ? UINT64_MAX : ((timeout > timePassed) ? timeout - timePassed : 0);
-        return waitWithProcessDeathCheck(timeoutLeft, [&](uint64_t stepTimeoutNs) {
-            return vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll, stepTimeoutNs);
-        });
+        const uint64_t stepSliceNs =
+            checkWaitState ? (100ULL * 1000ULL * 1000ULL) : (1ULL * 1000ULL * 1000ULL * 1000ULL);
+        return waitWithProcessDeathCheck(
+            timeoutLeft,
+            [&](uint64_t stepTimeoutNs) {
+                return vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll,
+                                           stepTimeoutNs);
+            },
+            [&]() { return asyncOp.isClosing(); }, stepSliceNs);
     }
 
     VkResult waitForFence(VkFence fence, uint64_t timeout) {
-        VkDevice device;
-        VulkanDispatch* vk;
-        VkFence underlyingFence = VK_NULL_HANDLE;
-        std::shared_ptr<void> fenceLifetime;
+        VkDevice device = VK_NULL_HANDLE;
+        VulkanDispatch* vk = nullptr;
+        ScopedAsyncDeviceOp asyncOp;
         {
             std::lock_guard<std::mutex> lock(mMutex);
             auto fenceInfoIt = mFenceInfo.find(fence);
@@ -12031,26 +12176,106 @@ class VkDecoderGlobalState::Impl {
                 // TODO: Async wait for semaphores
                 return VK_SUCCESS;
             }
-            auto& fenceInfo = fenceInfoIt->second;
-
-            device = fenceInfo.device;
-            vk = fenceInfo.vk;
-            if (fenceInfo.underlying != VK_NULL_HANDLE) {
-                underlyingFence = fenceInfo.underlying;
-                fenceLifetime = std::move(fenceInfo.fenceLifetime);
-                mFenceInfo.erase(fenceInfoIt);
+            device = fenceInfoIt->second.device;
+            vk = fenceInfoIt->second.vk;
+            auto* devInfo = gfxstream::base::find(mDeviceInfo, device);
+            if (!devInfo) {
+                return VK_SUCCESS;
             }
+            asyncOp = ScopedAsyncDeviceOp(devInfo->asyncWaitState);
         }
 
-        if (underlyingFence != VK_NULL_HANDLE) {
-            return waitWithProcessDeathCheck(timeout, [&](uint64_t stepTimeoutNs) {
-                return vk->vkWaitForFences(device, 1, &underlyingFence, true, stepTimeoutNs);
-            });
-        }
-
-        return waitForFences(device, vk, 1, &fence, true, timeout, true);
+        return waitForFences(device, vk, 1, &fence, true, timeout, true, std::move(asyncOp));
     }
 
+    VkResult waitForExportedSemaphoreSync(VkDevice device, uint64_t syncId, uint64_t timeout) {
+        VulkanDispatch* vk = nullptr;
+        VkFence underlyingFence = VK_NULL_HANDLE;
+        std::shared_ptr<void> fenceLifetime;
+        bool tracksOrigFenceWait = false;
+        ScopedAsyncDeviceOp asyncOp;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto* devInfo = gfxstream::base::find(mDeviceInfo, device);
+            if (!devInfo) {
+                return VK_SUCCESS;
+            }
+            const ExportedSemaphoreSyncKey syncKey{
+                .device = device,
+                .syncId = syncId,
+            };
+            auto syncIt = mExportedSemaphoreSyncs.find(syncKey);
+            if (syncIt == mExportedSemaphoreSyncs.end()) {
+                return VK_SUCCESS;
+            }
+            ExportedSemaphoreSyncInfo syncInfo = std::move(syncIt->second);
+            mExportedSemaphoreSyncs.erase(syncIt);
+
+            if (syncInfo.underlying == VK_NULL_HANDLE) {
+                return VK_SUCCESS;
+            }
+            vk = syncInfo.vk;
+            underlyingFence = syncInfo.underlying;
+            fenceLifetime = std::move(syncInfo.fenceLifetime);
+            tracksOrigFenceWait = syncInfo.tracksOrigFenceWait;
+            asyncOp = ScopedAsyncDeviceOp(devInfo->asyncWaitState);
+        }
+
+        constexpr uint64_t kSyncThreadStepSliceNs = 100ULL * 1000ULL * 1000ULL;
+        VkResult res = waitWithProcessDeathCheck(
+            timeout,
+            [&](uint64_t stepTimeoutNs) {
+                return vk->vkWaitForFences(device, 1, &underlyingFence, true, stepTimeoutNs);
+            },
+            [&]() { return asyncOp.isClosing(); }, kSyncThreadStepSliceNs);
+
+        fenceLifetime.reset();
+
+        if (tracksOrigFenceWait && !asyncOp.isClosing()) {
+            std::lock_guard<std::mutex> lock(mMutex);
+            releaseOrigFenceExportWaitLocked(device, underlyingFence);
+        }
+        return res;
+    }
+
+    void cleanupContextExportedSemaphoreSyncs(uint32_t contextId) {
+        if (contextId == 0) {
+            return;
+        }
+        struct PendingLifetimeCleanup {
+            std::shared_ptr<void> fenceLifetime;
+            ScopedAsyncDeviceOp asyncOp;
+        };
+        std::vector<PendingLifetimeCleanup> cleanups;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            for (auto it = mExportedSemaphoreSyncs.begin(); it != mExportedSemaphoreSyncs.end();) {
+                if (it->second.contextId != contextId) {
+                    ++it;
+                    continue;
+                }
+                ExportedSemaphoreSyncInfo syncInfo = std::move(it->second);
+                it = mExportedSemaphoreSyncs.erase(it);
+                if (syncInfo.tracksOrigFenceWait && syncInfo.underlying != VK_NULL_HANDLE) {
+                    releaseOrigFenceExportWaitLocked(syncInfo.device, syncInfo.underlying);
+                }
+                if (syncInfo.fenceLifetime) {
+                    ScopedAsyncDeviceOp asyncOp;
+                    if (auto* devInfo = gfxstream::base::find(mDeviceInfo, syncInfo.device)) {
+                        asyncOp = ScopedAsyncDeviceOp(devInfo->asyncWaitState);
+                    }
+                    cleanups.push_back(PendingLifetimeCleanup{
+                        .fenceLifetime = std::move(syncInfo.fenceLifetime),
+                        .asyncOp = std::move(asyncOp),
+                    });
+                }
+            }
+        }
+        for (auto& item : cleanups) {
+            item.fenceLifetime.reset();
+            item.asyncOp.reset();
+        }
+    }
 
     AsyncResult registerQsriCallback(Boxed<VkImage> boxed_image, VkQsriTimeline::Callback callback) {
         std::lock_guard<std::mutex> lock(mMutex);
@@ -13088,6 +13313,13 @@ class VkDecoderGlobalState::Impl {
         extractInfosWithDeviceInto(device, mSemaphoreInfo, deviceObjects.semaphores);
         extractInfosWithDeviceInto(device, mShaderModuleInfo, deviceObjects.shaderModules);
         extractInfosWithDeviceInto(device, mSamplerYcbcrConversionInfo, deviceObjects.samplerYcbcrConversions);
+        extractInfosWithDeviceInto(device, mExportedSemaphoreSyncs,
+                                   deviceObjects.exportedSemaphoreSyncs);
+        if (auto& waitState = deviceObjects.device.mapped().asyncWaitState) {
+            std::lock_guard<std::mutex> waitLock(waitState->mutex);
+            waitState->closing = true;
+            waitState->cv.notify_all();
+        }
     }
 
     void extractInstanceAndDependenciesLocked(VkInstance instance, InstanceObjects& objects)
@@ -13127,6 +13359,17 @@ class VkDecoderGlobalState::Impl {
             // https://bugs.chromium.org/p/chromium/issues/detail?id=1074600
             // it's important to idle the device before destroying it!
             VkResult res = deviceDispatch->vkDeviceWaitIdle(device);
+
+            for (auto& [_, fenceInfo] : deviceObjects.fences) {
+                std::lock_guard<std::mutex> fenceLock(fenceInfo.mutex);
+                fenceInfo.cv.notify_all();
+            }
+            if (deviceInfo.asyncWaitState) {
+                std::unique_lock<std::mutex> waitLock(deviceInfo.asyncWaitState->mutex);
+                deviceInfo.asyncWaitState->cv.wait(
+                    waitLock, [&] { return deviceInfo.asyncWaitState->activeOps == 0; });
+            }
+
             if (res != VK_SUCCESS) {
                 // Something went wrong.. Skip destroying the vulkan objects of the device
                 // to avoid further issues.
@@ -13276,6 +13519,8 @@ class VkDecoderGlobalState::Impl {
                 delete_VkRenderPass(renderPassInfo.boxed);
             }
 
+            deviceObjects.exportedSemaphoreSyncs.clear();
+
             destroyDeviceWithExclusiveInfo(device, deviceInfo, deviceObjects.fences,
                                            deviceObjects.queues);
     }
@@ -13375,6 +13620,7 @@ class VkDecoderGlobalState::Impl {
 
     VulkanDispatch* m_vk;
     VkEmulation* m_vkEmulation;
+    gfxstream::host::FeatureSet mTestFeatures{};
     VkMemoryAllocationHelper mMemoryAllocationHelper;
     gfxstream::host::RenderDocWithMultipleVkInstances* mRenderDocWithMultipleVkInstances = nullptr;
     bool mSnapshotsEnabled = false;
@@ -13528,6 +13774,10 @@ class VkDecoderGlobalState::Impl {
     std::unordered_map<VkSemaphore, SemaphoreInfo> mSemaphoreInfo GUARDED_BY(mMutex);
     std::unordered_map<VkShaderModule, ShaderModuleInfo> mShaderModuleInfo GUARDED_BY(mMutex);
     std::unordered_map<VkSamplerYcbcrConversion, SamplerYcbcrConversionInfo> mSamplerYcbcrConversionInfo GUARDED_BY(mMutex);
+    std::unordered_map<ExportedSemaphoreSyncKey, ExportedSemaphoreSyncInfo,
+                       ExportedSemaphoreSyncKey::Hash>
+        mExportedSemaphoreSyncs GUARDED_BY(mMutex);
+    uint64_t mNextFenceGeneration GUARDED_BY(mMutex) = 0;
 
 #ifdef _WIN32
     int mSemaphoreId = 1;
@@ -13619,7 +13869,8 @@ class VkDecoderGlobalState::Impl {
 };
 
 VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
-    : mImpl(new VkDecoderGlobalState::Impl(emulation)) {}
+    : mImpl(emulation ? new VkDecoderGlobalState::Impl(emulation)
+                      : new VkDecoderGlobalState::Impl()) {}
 
 VkDecoderGlobalState::~VkDecoderGlobalState() = default;
 
@@ -15096,6 +15347,69 @@ void VkDecoderGlobalState::on_vkQueueWaitIdleAsyncGOOGLE(gfxstream::base::BumpPo
     mImpl->on_vkQueueWaitIdle(pool, apiCallHandle, Boxed<VkQueue>(queue));
 }
 
+// The following are the same as the synchronous reset calls, but the guest does not wait for the
+// result. Only sent by guests when the host advertises vulkanCapset::hasAsyncResets.
+void VkDecoderGlobalState::on_vkResetFencesAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                                       VkSnapshotApiCallHandle apiCallHandle,
+                                                       VkDevice device, uint32_t fenceCount,
+                                                       const VkFence* pFences) {
+    VkResult result =
+        mImpl->on_vkResetFences(pool, apiCallHandle, Boxed<VkDevice>(device), fenceCount, pFences);
+    if (result != VK_SUCCESS) {
+        GFXSTREAM_ERROR("vkResetFencesAsyncGOOGLE failed: %s (%d), device=%p, fenceCount=%u",
+                        string_VkResult(result), result, device, fenceCount);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->on_DeviceLost();
+        }
+    }
+}
+
+void VkDecoderGlobalState::on_vkResetCommandPoolAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                                            VkSnapshotApiCallHandle apiCallHandle,
+                                                            VkDevice device,
+                                                            VkCommandPool commandPool,
+                                                            VkCommandPoolResetFlags flags) {
+    VkResult result = mImpl->on_vkResetCommandPool(pool, apiCallHandle, Boxed<VkDevice>(device),
+                                                   commandPool, flags);
+    if (result != VK_SUCCESS) {
+        GFXSTREAM_ERROR(
+            "vkResetCommandPoolAsyncGOOGLE failed: %s (%d), device=%p, commandPool=%p, flags=0x%x",
+            string_VkResult(result), result, device, commandPool, flags);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->on_DeviceLost();
+        }
+    }
+}
+
+void VkDecoderGlobalState::on_vkResetDescriptorPoolAsyncGOOGLE(
+    gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle, VkDevice device,
+    VkDescriptorPool descriptorPool, VkDescriptorPoolResetFlags flags) {
+    VkResult result = mImpl->on_vkResetDescriptorPool(pool, apiCallHandle, Boxed<VkDevice>(device),
+                                                      descriptorPool, flags);
+    if (result != VK_SUCCESS) {
+        GFXSTREAM_ERROR(
+            "vkResetDescriptorPoolAsyncGOOGLE failed: %s (%d), device=%p, descriptorPool=%p, "
+            "flags=0x%x",
+            string_VkResult(result), result, device, descriptorPool, flags);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->on_DeviceLost();
+        }
+    }
+}
+
+void VkDecoderGlobalState::on_vkResetEventAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                                      VkSnapshotApiCallHandle apiCallHandle,
+                                                      VkDevice device, VkEvent event) {
+    VkResult result = mImpl->on_vkResetEvent(pool, apiCallHandle, Boxed<VkDevice>(device), event);
+    if (result != VK_SUCCESS) {
+        GFXSTREAM_ERROR("vkResetEventAsyncGOOGLE failed: %s (%d), device=%p, event=%p",
+                        string_VkResult(result), result, device, event);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            mImpl->on_DeviceLost();
+        }
+    }
+}
+
 void VkDecoderGlobalState::on_vkQueueBindSparseAsyncGOOGLE(gfxstream::base::BumpPool* pool,
                                                            VkSnapshotApiCallHandle apiCallHandle,
                                                            VkQueue queue, uint32_t bindInfoCount,
@@ -15325,11 +15639,42 @@ VkResult VkDecoderGlobalState::on_vkSetDebugUtilsObjectTagEXT(
 void VkDecoderGlobalState::on_DeviceLost() { mImpl->on_DeviceLost(); }
 
 VkResult VkDecoderGlobalState::waitForFence(Boxed<VkFence> boxed_fence, uint64_t timeout) {
-    VkFence fence =
-        (BoxedHandleManager::Store::EM::getHandleType(boxed_fence.toRaw()) == Tag_VkFence)
-            ? unbox_VkFence(boxed_fence)
-            : boxed_fence.value();
+    if (!boxed_fence ||
+        BoxedHandleManager::Store::EM::getHandleType(boxed_fence.toRaw()) != Tag_VkFence) {
+        return VK_SUCCESS;
+    }
+    VkFence fence = try_unbox_VkFence(boxed_fence);
+    if (fence == VK_NULL_HANDLE) {
+        return VK_SUCCESS;
+    }
     return mImpl->waitForFence(fence, timeout);
+}
+
+VkResult VkDecoderGlobalState::waitForFence(Boxed<VkDevice> boxed_device,
+                                            Boxed<VkFence> boxed_fence, uint64_t timeout) {
+    if (!boxed_fence) {
+        return VK_SUCCESS;
+    }
+    if (BoxedHandleManager::Store::EM::getHandleType(boxed_fence.toRaw()) == Tag_VkFence) {
+        VkFence fence = try_unbox_VkFence(boxed_fence);
+        if (fence == VK_NULL_HANDLE) {
+            return VK_SUCCESS;
+        }
+        return mImpl->waitForFence(fence, timeout);
+    }
+    if (!boxed_device ||
+        BoxedHandleManager::Store::EM::getHandleType(boxed_device.toRaw()) != Tag_VkDevice) {
+        return VK_SUCCESS;
+    }
+    VkDevice device = try_unbox_VkDevice(boxed_device);
+    if (device == VK_NULL_HANDLE) {
+        return VK_SUCCESS;
+    }
+    return mImpl->waitForExportedSemaphoreSync(device, boxed_fence.toRaw(), timeout);
+}
+
+void VkDecoderGlobalState::cleanupContextExportedSemaphoreSyncs(uint32_t contextId) {
+    mImpl->cleanupContextExportedSemaphoreSyncs(contextId);
 }
 
 AsyncResult VkDecoderGlobalState::registerQsriCallback(Boxed<VkImage> image,

@@ -90,7 +90,8 @@ class SyncThread : public gfxstream::base::Thread {
     // This increments the timeline after the QSRI completes.
     void triggerWaitVkQsri(vk::Boxed<VkImage> vkImage, uint64_t timeline);
 
-    void triggerWaitVkWithCompletionCallback(vk::Boxed<VkFence> fenceHandle,
+    void triggerWaitVkWithCompletionCallback(vk::Boxed<VkDevice> vkDevice,
+                                             vk::Boxed<VkFence> fenceHandle,
                                              FenceCompletionCallback);
     void triggerWaitVkQsriWithCompletionCallback(vk::Boxed<VkImage> image,
                                                  FenceCompletionCallback);
@@ -135,7 +136,8 @@ class SyncThread : public gfxstream::base::Thread {
     // |doSyncThreadCmd| execute the actual task. These run on the sync thread.
     void doSyncThreadCmd(Command&& command, ThreadPool::WorkerId);
 
-    static int doSyncWaitVk(vk::Boxed<VkFence>, std::function<void()> onComplete);
+    static int doSyncWaitVk(vk::Boxed<VkDevice>, vk::Boxed<VkFence>,
+                            std::function<void()> onComplete);
 
     // EGL objects / object handles specific to
     // a sync thread.
