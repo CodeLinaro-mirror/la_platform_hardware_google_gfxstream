@@ -2902,6 +2902,62 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, AcquireSyncFdFenceRejectsSemaphoreHa
     mPeer.destroyFence(mBoxedDevice, boxedFence);
 }
 
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceIsReusedAcrossRepeatedResets) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence fence1 = unbox_VkFence(boxedFence);
+
+    // First reset swaps out fence1 (pool is empty) and pools it as idle unsignaled.
+    ASSERT_EQ(VK_SUCCESS, mPeer.resetFence(mBoxedDevice, boxedFence));
+    const VkFence fence2 = unbox_VkFence(boxedFence);
+    EXPECT_NE(fence1, fence2);
+
+    // Subsequent resets ping-pong between fence1 and fence2 without allocating new host fences.
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_EQ(VK_SUCCESS, mPeer.resetFence(mBoxedDevice, boxedFence));
+        EXPECT_EQ((i % 2 == 0) ? fence1 : fence2, unbox_VkFence(boxedFence));
+    }
+
+    mPeer.destroyFence(mBoxedDevice, boxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DestroyedUnsubmittedFenceReusedOnlyForUnsignaledCreate) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence unsubmittedFence = unbox_VkFence(boxedFence);
+    mPeer.destroyFence(mBoxedDevice, boxedFence);
+
+    // Signaled create cannot reuse an unsignaled fence.
+    Boxed<VkFence> signaledFence = createFence(/*exportable=*/true, /*signaled=*/true);
+    EXPECT_NE(unsubmittedFence, unbox_VkFence(signaledFence));
+
+    // Unsignaled create reuses the pooled idle unsignaled fence.
+    Boxed<VkFence> unsignaledFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    EXPECT_EQ(unsubmittedFence, unbox_VkFence(unsignaledFence));
+
+    mPeer.destroyFence(mBoxedDevice, signaledFence);
+    mPeer.destroyFence(mBoxedDevice, unsignaledFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceWithPendingWaitNotRecycledEarly) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence exportedFence = unbox_VkFence(boxedFence);
+    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    ASSERT_EQ(exportedFence, syncFdFence.fence);
+
+    // Destroy while unsubmitted and pinned by an outstanding sync fd wait.
+    mPeer.destroyFence(mBoxedDevice, boxedFence);
+
+    Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/false);
+    EXPECT_NE(exportedFence, unbox_VkFence(boxedFence2));
+
+    // Once the wait finishes (times out because never submitted), the fence can be reused.
+    EXPECT_EQ(VK_TIMEOUT, waitWithDeadline(syncFdFence, /*timeoutNs=*/10'000'000));
+    Boxed<VkFence> boxedFence3 = createFence(/*exportable=*/true, /*signaled=*/false);
+    EXPECT_EQ(exportedFence, unbox_VkFence(boxedFence3));
+
+    mPeer.destroyFence(mBoxedDevice, boxedFence2);
+    mPeer.destroyFence(mBoxedDevice, boxedFence3);
+}
+
 }  // namespace
 }  // namespace vk
 }  // namespace host

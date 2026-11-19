@@ -5453,6 +5453,7 @@ class VkDecoderGlobalState::Impl {
                 continue;
             }
             Boxed<VkFence> boxed_fence = fenceInfoIt->second.boxed;
+            const auto poolState = pooledFenceState(fenceInfoIt->second);
 
             VkFence replacement = deviceInfo->externalFencePool->pop(
                 &createInfo, [this](VkFence pooled) { return canRecycleExternalFence(pooled); });
@@ -5474,7 +5475,7 @@ class VkDecoderGlobalState::Impl {
             replacementInfo.external = true;
             replacementInfo.setState(FenceInfo::State::kNotWaitable);
 
-            deviceInfo->externalFencePool->add(fence);
+            deviceInfo->externalFencePool->add(fence, poolState);
         }
 
         return VK_SUCCESS;
@@ -5899,7 +5900,7 @@ class VkDecoderGlobalState::Impl {
                 if (boxed) {
                     set_boxed_non_dispatchable_VkFence(boxed, VK_NULL_HANDLE);
                 }
-                deviceInfo.externalFencePool->add(fence);
+                deviceInfo.externalFencePool->add(fence, pooledFenceState(fenceInfo));
                 return DestroyFenceStatus::kRecycled;
             }
             if (!boxed) {
@@ -9323,6 +9324,7 @@ class VkDecoderGlobalState::Impl {
         if (fence != VK_NULL_HANDLE) {
             auto fenceInfo = gfxstream::base::find(mFenceInfo, fence);
             if (fenceInfo != nullptr) {
+                fenceInfo->setState(FenceInfo::State::kWaitable);
                 fenceInfo->latestUse = aniCompletedWaitable;
             }
         }
@@ -11495,9 +11497,21 @@ class VkDecoderGlobalState::Impl {
         auto queue = unbox_VkQueue(boxed_queue);
         auto vk = dispatch_VkQueue(boxed_queue);
 
+        auto markFenceSubmitted = [this, fence]() {
+            if (fence == VK_NULL_HANDLE) return;
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence)) {
+                fenceInfo->setState(FenceInfo::State::kWaitable);
+            }
+        };
+
         if (!hasTimelineSemaphoreSubmitInfo) {
             (void)pool;
-            return vk->vkQueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
+            VkResult res = vk->vkQueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
+            if (res == VK_SUCCESS) {
+                markFenceSubmitted();
+            }
+            return res;
         } else {
             std::vector<VkPipelineStageFlags> waitDstStageMasks;
             VkTimelineSemaphoreSubmitInfoKHR currTsSi = {
@@ -11519,13 +11533,18 @@ class VkDecoderGlobalState::Impl {
             VkBindSparseInfo currBi;
 
             VkResult res;
+            bool fenceSubmitted = false;
 
             for (uint32_t i = 0; i < bindInfoCount; ++i) {
                 const VkTimelineSemaphoreSubmitInfoKHR* tsSi =
                     vk_find_struct<VkTimelineSemaphoreSubmitInfoKHR>(pBindInfo + i);
                 if (!tsSi) {
                     res = vk->vkQueueBindSparse(queue, 1, pBindInfo + i, fence);
-                    if (VK_SUCCESS != res) return res;
+                    if (VK_SUCCESS != res) {
+                        if (fenceSubmitted) markFenceSubmitted();
+                        return res;
+                    }
+                    fenceSubmitted = true;
                     continue;
                 }
 
@@ -11544,7 +11563,10 @@ class VkDecoderGlobalState::Impl {
                 currSi.pSignalSemaphores = nullptr;
 
                 res = vk->vkQueueSubmit(queue, 1, &currSi, nullptr);
-                if (VK_SUCCESS != res) return res;
+                if (VK_SUCCESS != res) {
+                    if (fenceSubmitted) markFenceSubmitted();
+                    return res;
+                }
 
                 currBi = pBindInfo[i];
 
@@ -11556,7 +11578,10 @@ class VkDecoderGlobalState::Impl {
                 currBi.pSignalSemaphores = nullptr;
 
                 res = vk->vkQueueBindSparse(queue, 1, &currBi, nullptr);
-                if (VK_SUCCESS != res) return res;
+                if (VK_SUCCESS != res) {
+                    if (fenceSubmitted) markFenceSubmitted();
+                    return res;
+                }
 
                 currTsSi.waitSemaphoreValueCount = 0;
                 currTsSi.pWaitSemaphoreValues = nullptr;
@@ -11568,11 +11593,20 @@ class VkDecoderGlobalState::Impl {
                 currSi.signalSemaphoreCount = pBindInfo[i].signalSemaphoreCount;
                 currSi.pSignalSemaphores = pBindInfo[i].pSignalSemaphores;
 
-                res =
-                    vk->vkQueueSubmit(queue, 1, &currSi, i == bindInfoCount - 1 ? fence : nullptr);
-                if (VK_SUCCESS != res) return res;
+                VkFence submitFence = (i == bindInfoCount - 1) ? fence : VK_NULL_HANDLE;
+                res = vk->vkQueueSubmit(queue, 1, &currSi, submitFence);
+                if (VK_SUCCESS != res) {
+                    if (fenceSubmitted) markFenceSubmitted();
+                    return res;
+                }
+                if (submitFence != VK_NULL_HANDLE) {
+                    fenceSubmitted = true;
+                }
             }
 
+            if (fenceSubmitted) {
+                markFenceSubmitted();
+            }
             return VK_SUCCESS;
         }
     }
@@ -12342,6 +12376,13 @@ class VkDecoderGlobalState::Impl {
             });
             mSyncFdFencePins.erase(fence);
         }
+    }
+
+    static ExternalFencePool<VulkanDispatch>::PooledFenceState pooledFenceState(
+        const FenceInfo& fenceInfo) {
+        return fenceInfo.isNotWaitable()
+                   ? ExternalFencePool<VulkanDispatch>::PooledFenceState::kIdleUnsignaled
+                   : ExternalFencePool<VulkanDispatch>::PooledFenceState::kPendingOrSignaled;
     }
 
     // Whether a pooled external fence can be bound to a new guest fence.
