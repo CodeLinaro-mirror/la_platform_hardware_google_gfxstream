@@ -50,6 +50,9 @@
 #undef OP_last
 #include "render_channel_impl.h"
 #include "render_thread_info.h"
+#include "renderer_impl.h"
+#include "gfxstream/host/address_space_device.h"
+#include "render-utils/address_space_operations.h"
 
 #ifdef _MSC_VER
 #include "gfxstream/msvc.h"
@@ -1300,6 +1303,359 @@ TEST_F(RenderThreadDeadlockTest, ReloadProcessResourcesAfterRcSetPuid) {
     channel->stop();
     channel.reset();
     EXPECT_TRUE(fb->waitForAllPendingCleanups(std::chrono::milliseconds(500)));
+}
+
+TEST_F(RenderThreadDeadlockTest, AsgRenderThreadCancelPausePreSnapshotAndAbortRecovery) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+
+    const uint32_t contextId = 12348;
+    fb->createGraphicsProcessResources(contextId);
+
+    struct SharedState {
+        std::mutex mu;
+        std::condition_variable cv;
+        int unavailableCalls = 0;
+        int pauseStatusReturned = 0;
+        RenderThread* renderThread = nullptr;
+    };
+    auto state = std::make_shared<SharedState>();
+
+    AddressSpaceGraphicsContext::setConsumer(ConsumerInterface{
+        .create = [state](const AsgConsumerCreateInfo& info, Stream* loadStream) -> ConsumerHandle {
+            AsgConsumerCreateInfo wrappedInfo = info;
+            auto origOnUnavailable = info.callbacks.onUnavailableRead;
+            wrappedInfo.callbacks.onUnavailableRead = [state, origOnUnavailable]() {
+                {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    ++state->unavailableCalls;
+                    state->cv.notify_all();
+                }
+                const auto status = origOnUnavailable();
+                if (status == AsgOnUnavailableReadStatus::kPauseForSnapshot) {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    ++state->pauseStatusReturned;
+                    state->cv.notify_all();
+                }
+                return status;
+            };
+            auto* thread = new RenderThread(wrappedInfo, loadStream);
+            {
+                std::lock_guard<std::mutex> lock(state->mu);
+                state->renderThread = thread;
+            }
+            thread->start();
+            return static_cast<ConsumerHandle>(thread);
+        },
+        .destroy = [fb, contextId](ConsumerHandle consumer) {
+            auto* thread = static_cast<RenderThread*>(consumer);
+            fb->signalGuestProcessDead(contextId);
+            thread->waitForFinished();
+            {
+                gfxstream::base::AutoLock driverLock(*graphicsDriverLock());
+                thread->sendExitSignal();
+                thread->wait();
+            }
+            delete thread;
+        },
+        .preSave = [](ConsumerHandle consumer) {
+            static_cast<RenderThread*>(consumer)->pausePreSnapshot();
+        },
+        .globalPreSave = []() {},
+        .save = [](ConsumerHandle consumer, Stream* stream) {
+            static_cast<RenderThread*>(consumer)->save(stream);
+        },
+        .globalPostSave = []() {},
+        .postSave = [](ConsumerHandle consumer) {
+            static_cast<RenderThread*>(consumer)->resume();
+        },
+        .postLoad = [](ConsumerHandle) {},
+        .globalPreLoad = []() {},
+        .reloadRingConfig = [](ConsumerHandle consumer) {
+            static_cast<RenderThread*>(consumer)->addressSpaceGraphicsReloadRingConfig();
+        },
+        .waitForPause = [](ConsumerHandle consumer) -> bool {
+            static_cast<RenderThread*>(consumer)->waitForPausePreSnapshot();
+            return true;
+        },
+        .cancelPreSave = [](ConsumerHandle consumer) {
+            static_cast<RenderThread*>(consumer)->cancelPausePreSnapshot();
+        },
+    });
+
+    auto asgMemory = std::make_shared<std::vector<char>>(
+        kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0);
+    AddressSpaceCreateInfo createInfo = {};
+    createInfo.handle = 1;
+    createInfo.type = ADDRESS_SPACE_CONTEXT_TYPE_VIRTIO_GPU_GRAPHICS;
+    createInfo.createRenderThread = true;
+    createInfo.externalAddr = asgMemory->data();
+    createInfo.externalAddrSize = asgMemory->size();
+    createInfo.virtioGpuContextId = contextId;
+    auto asg = std::make_unique<AddressSpaceGraphicsContext>(createInfo);
+
+    // Wait for RenderThread::main() to enter its startup flags read loop (onUnavailableRead).
+    {
+        std::unique_lock<std::mutex> lock(state->mu);
+        ASSERT_TRUE(state->cv.wait_for(lock, std::chrono::seconds(5),
+                                       [&] { return state->unavailableCalls >= 1; }));
+        ASSERT_NE(state->renderThread, nullptr);
+    }
+
+    // 1. cancelPausePreSnapshot() on SnapshotState::Empty is a safe no-op.
+    state->renderThread->cancelPausePreSnapshot();
+    EXPECT_FALSE(state->renderThread->isFinished());
+
+    // 2. Startup flags loop: exercise preSave -> waitForPreSave (SnapshotState::Finished) ->
+    //    cancelPreSave, plus rapid preSave -> cancelPreSave (StartSaving / abort recovery).
+    ASSERT_TRUE(asg->preSave());
+    ASSERT_TRUE(asg->waitForPreSave());
+    asg->cancelPreSave();
+    EXPECT_FALSE(state->renderThread->isFinished());
+
+    for (int i = 0; i < 8; ++i) {
+        ASSERT_TRUE(asg->preSave());
+        if (i % 2 == 0) {
+            std::this_thread::yield();
+        }
+        asg->cancelPreSave();
+    }
+    EXPECT_FALSE(state->renderThread->isFinished());
+
+    // 3. Send startup 4-byte flags + OP_rcGetRendererVersion over ASG ring so RenderThread enters
+    //    its main packet loop (attach view-only without mutating ringStorage while RenderThread runs).
+    char* ringStorage = asgMemory->data();
+    char* writeBuffer = ringStorage + kAsgConsumerRingStorageSize;
+    struct asg_context guestCtx = {};
+    guestCtx.to_host = reinterpret_cast<struct ring_buffer*>(
+        ringStorage + offsetof(struct asg_ring_storage, to_host));
+    guestCtx.to_host_large_xfer.ring = reinterpret_cast<struct ring_buffer*>(
+        ringStorage + offsetof(struct asg_ring_storage, to_host_large_xfer));
+    guestCtx.from_host_large_xfer.ring = reinterpret_cast<struct ring_buffer*>(
+        ringStorage + offsetof(struct asg_ring_storage, from_host_large_xfer));
+    guestCtx.buffer = writeBuffer;
+    guestCtx.buffer_size = kAsgWriteBufferSize;
+    guestCtx.host_state = reinterpret_cast<asg_host_state*>(&guestCtx.to_host->state);
+    guestCtx.ring_config = reinterpret_cast<asg_ring_config*>(guestCtx.to_host->config);
+    ring_buffer_init_view_only(&guestCtx.to_host_large_xfer.view,
+                               reinterpret_cast<uint8_t*>(writeBuffer), kAsgWriteBufferSize);
+    ring_buffer_init_view_only(&guestCtx.from_host_large_xfer.view,
+                               reinterpret_cast<uint8_t*>(writeBuffer), kAsgWriteBufferSize);
+
+    uint32_t writeOffset = 0;
+    auto sendRingBytes = [&](const void* data, uint32_t len) {
+        std::memcpy(writeBuffer + writeOffset, data, len);
+        asg_type1_xfer xfer = {.offset = writeOffset, .size = len};
+        writeOffset += len;
+        ASSERT_EQ(1, ring_buffer_write(guestCtx.to_host, &xfer, sizeof(xfer), 1));
+        AddressSpaceDevicePingInfo notifyPing = {.metadata = ASG_NOTIFY_AVAILABLE};
+        asg->perform(&notifyPing);
+    };
+    auto waitRingReply = [&](size_t expectedBytes) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (ring_buffer_available_read(guestCtx.from_host_large_xfer.ring,
+                                          &guestCtx.from_host_large_xfer.view) < expectedBytes) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::vector<uint8_t> reply(expectedBytes, 0);
+        ASSERT_EQ(1, ring_buffer_view_read(guestCtx.from_host_large_xfer.ring,
+                                           &guestCtx.from_host_large_xfer.view,
+                                           reply.data(), reply.size(), 1));
+    };
+
+    struct {
+        uint32_t flags = 0;
+        uint32_t opcode = OP_rcGetRendererVersion;
+        uint32_t packetLen = 8;
+    } firstMsg;
+    static_assert(sizeof(firstMsg) == 12);
+    sendRingBytes(&firstMsg, sizeof(firstMsg));
+    waitRingReply(sizeof(GLint));
+
+    // Wait for RenderThread::main() to block in onUnavailableRead() inside the main packet loop.
+    int callsAfterFirstReply = 0;
+    {
+        std::lock_guard<std::mutex> lock(state->mu);
+        callsAfterFirstReply = state->unavailableCalls;
+    }
+    {
+        AddressSpaceDevicePingInfo wakePing = {.metadata = ASG_NOTIFY_AVAILABLE};
+        asg->perform(&wakePing);
+        std::unique_lock<std::mutex> lock(state->mu);
+        ASSERT_TRUE(state->cv.wait_for(
+            lock, std::chrono::seconds(5),
+            [&] { return state->unavailableCalls > callsAfterFirstReply; }));
+    }
+
+    // 4. Main packet loop: exercise back-to-back preSave -> waitForPreSave -> cancelPreSave ->
+    //    preSave -> waitForPreSave -> postSave (ensuring doSnapshotOp() exits before a subsequent
+    //    pausePreSnapshot() starts) plus rapid preSave -> cancelPreSave abort recovery.
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_TRUE(asg->preSave());
+        ASSERT_TRUE(asg->waitForPreSave());
+        asg->cancelPreSave();
+        ASSERT_TRUE(asg->preSave());
+        ASSERT_TRUE(asg->waitForPreSave());
+        ASSERT_TRUE(asg->postSave());
+    }
+    EXPECT_FALSE(state->renderThread->isFinished());
+
+    for (int i = 0; i < 8; ++i) {
+        ASSERT_TRUE(asg->preSave());
+        if (i % 2 == 0) {
+            std::this_thread::yield();
+        }
+        asg->cancelPreSave();
+    }
+    EXPECT_FALSE(state->renderThread->isFinished());
+
+    // 5. Verify RenderThread remains alive and decodes a second OP_rcGetRendererVersion packet
+    //    (exercising mNeedReloadProcessResources reload).
+    struct {
+        uint32_t opcode = OP_rcGetRendererVersion;
+        uint32_t packetLen = 8;
+    } secondMsg;
+    sendRingBytes(&secondMsg, sizeof(secondMsg));
+    waitRingReply(sizeof(GLint));
+    EXPECT_FALSE(state->renderThread->isFinished());
+
+    asg.reset();
+    AddressSpaceGraphicsContext::clear();
+    AddressSpaceGraphicsContext::setConsumer({});
+    EXPECT_TRUE(fb->waitForAllPendingCleanups(std::chrono::milliseconds(500)));
+}
+
+TEST_F(RenderThreadDeadlockTest, RendererImplAsgFailedLoadCleansUpParkedPostLoadThreads) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+
+    const uint32_t ctxId1 = 12351;
+    const uint32_t ctxId2 = 12352;
+    fb->createGraphicsProcessResources(ctxId1);
+    fb->createGraphicsProcessResources(ctxId2);
+
+    auto renderer = std::make_shared<RendererImpl>();
+    std::vector<char> mem1(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0);
+    std::vector<char> mem2(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0);
+    struct CleanupGuard {
+        FrameBuffer* fb = nullptr;
+        uint32_t id1 = 0;
+        uint32_t id2 = 0;
+        ~CleanupGuard() {
+            GetAsgOperations().clear();
+            AddressSpaceGraphicsContext::clear();
+            AddressSpaceGraphicsContext::setConsumer({});
+            gfxstream_address_space_set_load_resources({});
+            if (fb) {
+                fb->signalGuestProcessDead(id1);
+                fb->signalGuestProcessDead(id2);
+                fb->waitForAllPendingCleanups(std::chrono::milliseconds(500));
+            }
+        }
+    } guard{fb, ctxId1, ctxId2};
+
+    AddressSpaceGraphicsContext::setConsumer(ConsumerInterface{
+        .create = [renderer](const AsgConsumerCreateInfo& info, Stream* loadStream) {
+            return renderer->addressSpaceGraphicsConsumerCreate(info, loadStream);
+        },
+        .destroy = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerDestroy(consumer);
+        },
+        .preSave = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerPreSave(consumer);
+        },
+        .globalPreSave = [renderer]() { renderer->pauseAllPreSave(); },
+        .save = [renderer](void* consumer, Stream* stream) {
+            renderer->addressSpaceGraphicsConsumerSave(consumer, stream);
+        },
+        .globalPostSave = [renderer]() { renderer->resumeAll(); },
+        .postSave = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerPostSave(consumer);
+        },
+        .postLoad = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerRegisterPostLoadRenderThread(consumer);
+        },
+        .globalPreLoad = []() {},
+        .reloadRingConfig = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerReloadRingConfig(consumer);
+        },
+        .waitForPause = [renderer](void* consumer) {
+            return renderer->addressSpaceGraphicsConsumerWaitForPause(consumer);
+        },
+        .cancelPreSave = [renderer](void* consumer) {
+            renderer->addressSpaceGraphicsConsumerCancelPreSave(consumer);
+        },
+    });
+
+    auto ops = GetAsgOperations();
+
+    auto makeCtx = [&](uint32_t ctxId, std::vector<char>* mem) {
+        AddressSpaceCreateInfo ci = {};
+        ci.handle = ops.gen_handle();
+        ci.type = ADDRESS_SPACE_CONTEXT_TYPE_VIRTIO_GPU_GRAPHICS;
+        ci.createRenderThread = true;
+        ci.externalAddr = mem->data();
+        ci.externalAddrSize = mem->size();
+        ci.virtioGpuContextId = ctxId;
+        ops.create_instance(ci);
+        return ci.handle;
+    };
+    const uint32_t h1 = makeCtx(ctxId1, &mem1);
+    const uint32_t h2 = makeCtx(ctxId2, &mem2);
+
+    MemStream saved;
+    ASSERT_EQ(gfxstream_address_space_save_memory_state(&saved), 0);
+    ASSERT_GT(saved.writtenSize(), 16u);
+
+    // Truncate inside the second context's RenderThread payload so the first context loads,
+    // starts a parked RenderThread, and registers in mAdditionalPostLoadRenderThreads, while the
+    // second context fails with stream->hasErrors() and triggers full rollback + resumeAll().
+    MemStream truncated(saved.writtenSize() - 4);
+    ASSERT_EQ(truncated.write(saved.buffer().data(), saved.writtenSize() - 4),
+              static_cast<ssize_t>(saved.writtenSize() - 4));
+    truncated.rewind();
+
+    AddressSpaceDeviceLoadResources loadResources;
+    loadResources.contextExternalMemoryMap[h1] = {mem1.data(), mem1.size()};
+    loadResources.contextExternalMemoryMap[h2] = {mem2.data(), mem2.size()};
+    ASSERT_EQ(gfxstream_address_space_set_load_resources(std::move(loadResources)), 0);
+
+    EXPECT_NE(gfxstream_address_space_load_memory_state(&truncated), 0);
+    renderer->resumeAll();
+
+    // Corrupting the inner RenderThread mStream (ReadBuffer m_validData > m_size) while keeping
+    // the outer saveStream length intact must cause RenderThread::loadSnapshot() to detect
+    // mStream->hasErrors() and mark the RenderThread finished instead of restoring corrupt state.
+    MemStream corruptInner;
+    corruptInner.putByte(1);
+    MemStream badPayload;
+    badPayload.putBe32(64);        // ReadBuffer m_size
+    badPayload.putBe32(0x7fffffff); // Invalid ReadBuffer m_validData > m_size
+    saveStream(&corruptInner, badPayload);
+    corruptInner.rewind();
+
+    std::atomic<int> unavailableReadCalls{0};
+    AsgConsumerCreateInfo directInfo = {};
+    directInfo.version = 1;
+    directInfo.ring_storage = mem1.data();
+    directInfo.buffer = mem1.data() + kAsgConsumerRingStorageSize;
+    directInfo.buffer_size = kAsgWriteBufferSize;
+    directInfo.buffer_flush_interval = kAsgWriteStepSize;
+    directInfo.callbacks.onUnavailableRead = [&unavailableReadCalls] {
+        ++unavailableReadCalls;
+        return AsgOnUnavailableReadStatus::kExit;
+    };
+    directInfo.virtioGpuContextId = ctxId1;
+    void* badConsumer = renderer->addressSpaceGraphicsConsumerCreate(directInfo, &corruptInner);
+    ASSERT_NE(badConsumer, nullptr);
+    renderer->addressSpaceGraphicsConsumerRegisterPostLoadRenderThread(badConsumer);
+    renderer->resumeAll();
+    auto* badThread = static_cast<RenderThread*>(badConsumer);
+    badThread->waitForFinished();
+    EXPECT_TRUE(badThread->isFinished());
+    EXPECT_EQ(unavailableReadCalls.load(), 0);
+    renderer->addressSpaceGraphicsConsumerDestroy(badConsumer);
 }
 
 TEST_F(FrameBufferTest, CleanupProcGLObjects) {
@@ -2609,6 +2965,428 @@ TEST_F(FrameBufferTest, ComposePostsDisplay0AndDisplay6ToSeparatePostCallbacks) 
     mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
     mFb->destroyDisplay(6);
     mFb->closeColorBuffer(outerHandle);
+    mFb->closeColorBuffer(innerHandle);
+}
+
+TEST_F(FrameBufferTest, Display0PreconfiguredModesSwitchWithoutReallocationAndSkipUnconfiguredSize) {
+    if (mUseSubWindow) {
+        GTEST_SKIP() << "Post callbacks are not delivered with a sub-window; nothing to assert.";
+    }
+    const int kUnfoldedWidth = 320;
+    const int kUnfoldedHeight = 280;
+    const int kTabletWidth = 300;
+    const int kTabletHeight = 200;
+    const int kDesktopWidth = 360;
+    const int kDesktopHeight = 260;
+    const int kUnconfiguredWidth = 140;
+    const int kUnconfiguredHeight = 310;
+
+    mFb->setDisplayConfigs(0, mWidth, mHeight, 420, 420);
+    mFb->setDisplayConfigs(1, kUnfoldedWidth, kUnfoldedHeight, 420, 420);
+    mFb->setDisplayConfigs(2, kTabletWidth, kTabletHeight, 240, 240);
+    mFb->setDisplayActiveConfig(0);
+
+    HandleType phoneHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, phoneHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(phoneHandle));
+
+    HandleType unfoldedHandle =
+        mFb->createColorBuffer(kUnfoldedWidth, kUnfoldedHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, unfoldedHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(unfoldedHandle));
+
+    HandleType tabletHandle =
+        mFb->createColorBuffer(kTabletWidth, kTabletHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, tabletHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(tabletHandle));
+
+    HandleType desktopHandle =
+        mFb->createColorBuffer(kDesktopWidth, kDesktopHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, desktopHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(desktopHandle));
+
+    HandleType unconfiguredHandle = mFb->createColorBuffer(kUnconfiguredWidth, kUnconfiguredHeight,
+                                                           GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, unconfiguredHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(unconfiguredHandle));
+
+    struct PostContext {
+        int count = 0;
+        uint32_t displayId = 99;
+        int width = 0;
+        int height = 0;
+    } postCtx;
+
+    auto onPostCb = +[](void* context, uint32_t displayId, int width, int height, int /*ydir*/,
+                        int /*format*/, int /*type*/, unsigned char* /*pixels*/) {
+        auto* ctx = static_cast<PostContext*>(context);
+        ++ctx->count;
+        ctx->displayId = displayId;
+        ctx->width = width;
+        ctx->height = height;
+    };
+
+    mFb->setPostCallback(onPostCb, &postCtx, /*displayId=*/0, /*useBgraReadback=*/false);
+    // Registering a larger display 0 config after setPostCallback() also pre-expands m_onPost[0].
+    mFb->setDisplayConfigs(3, kDesktopWidth, kDesktopHeight, 160, 160);
+
+    auto composeDisplay0 = [&](HandleType targetHandle, int w, int h) {
+        std::vector<uint8_t> composeBuf(sizeof(ComposeDevice_v2) + sizeof(ComposeLayer), 0);
+        auto* composeDev = reinterpret_cast<ComposeDevice_v2*>(composeBuf.data());
+        composeDev->version = 2;
+        composeDev->displayId = 0;
+        composeDev->targetHandle = targetHandle;
+        composeDev->numLayers = 1;
+        composeDev->layer[0].cbHandle = 0;
+        composeDev->layer[0].composeMode = HWC2_COMPOSITION_SOLID_COLOR;
+        composeDev->layer[0].displayFrame = {0, 0, w, h};
+        composeDev->layer[0].crop = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+        composeDev->layer[0].blendMode = HWC2_BLEND_MODE_NONE;
+        composeDev->layer[0].alpha = 1.0f;
+        composeDev->layer[0].color = {0, 128, 255, 255};
+        composeDev->layer[0].transform = HWC_TRANSFORM_NONE;
+        return mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(),
+                            /*post=*/true);
+    };
+
+    EXPECT_TRUE(composeDisplay0(phoneHandle, mWidth, mHeight));
+    if (!mUseSubWindow) {
+        EXPECT_EQ(1, postCtx.count);
+        EXPECT_EQ(0u, postCtx.displayId);
+        EXPECT_EQ(mWidth, postCtx.width);
+        EXPECT_EQ(mHeight, postCtx.height);
+    }
+
+    // Switching to the larger preconfigured unfolded mode primes immediately on its first frame.
+    EXPECT_TRUE(composeDisplay0(unfoldedHandle, kUnfoldedWidth, kUnfoldedHeight));
+    if (!mUseSubWindow) {
+        EXPECT_EQ(2, postCtx.count);
+        EXPECT_EQ(0u, postCtx.displayId);
+        EXPECT_EQ(kUnfoldedWidth, postCtx.width);
+        EXPECT_EQ(kUnfoldedHeight, postCtx.height);
+    }
+
+    // Switching to the preconfigured tablet mode also delivers immediately on its first frame.
+    EXPECT_TRUE(composeDisplay0(tabletHandle, kTabletWidth, kTabletHeight));
+    if (!mUseSubWindow) {
+        EXPECT_EQ(3, postCtx.count);
+        EXPECT_EQ(0u, postCtx.displayId);
+        EXPECT_EQ(kTabletWidth, postCtx.width);
+        EXPECT_EQ(kTabletHeight, postCtx.height);
+    }
+
+    // Switching to config 3 (registered after setPostCallback) also delivers immediately.
+    EXPECT_TRUE(composeDisplay0(desktopHandle, kDesktopWidth, kDesktopHeight));
+    if (!mUseSubWindow) {
+        EXPECT_EQ(4, postCtx.count);
+        EXPECT_EQ(0u, postCtx.displayId);
+        EXPECT_EQ(kDesktopWidth, postCtx.width);
+        EXPECT_EQ(kDesktopHeight, postCtx.height);
+    }
+
+    // An unconfigured size is rejected and does not overwrite m_onPost[0].
+    const int countBeforeUnconfigured = postCtx.count;
+    EXPECT_TRUE(composeDisplay0(unconfiguredHandle, kUnconfiguredWidth, kUnconfiguredHeight));
+    if (!mUseSubWindow) {
+        EXPECT_EQ(countBeforeUnconfigured, postCtx.count);
+        EXPECT_EQ(kDesktopWidth, postCtx.width);
+        EXPECT_EQ(kDesktopHeight, postCtx.height);
+    }
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->closeColorBuffer(unconfiguredHandle);
+    mFb->closeColorBuffer(desktopHandle);
+    mFb->closeColorBuffer(tabletHandle);
+    mFb->closeColorBuffer(unfoldedHandle);
+    mFb->closeColorBuffer(phoneHandle);
+}
+
+TEST_F(FrameBufferTest, PostSecondaryDisplayDoesNotOverwritePrimaryDisplay0) {
+    const int kSecondaryWidth = 160;
+    const int kSecondaryHeight = 120;
+    const uint32_t kSecondaryDisplayId = 7;
+
+    // Untracked primary ColorBuffer defaults to display 0.
+    HandleType untrackedPrimaryHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, untrackedPrimaryHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(untrackedPrimaryHandle));
+
+    HandleType primaryHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, primaryHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(primaryHandle));
+    std::vector<uint8_t> primaryPixels(static_cast<size_t>(mWidth) * mHeight * 4, 0);
+    for (size_t i = 0; i < primaryPixels.size(); i += 4) {
+        primaryPixels[i + 0] = 255;
+        primaryPixels[i + 1] = 0;
+        primaryPixels[i + 2] = 0;
+        primaryPixels[i + 3] = 255;
+    }
+    EXPECT_TRUE(mFb->updateColorBuffer(primaryHandle, 0, 0, mWidth, mHeight,
+                                       GfxstreamFormat::R8G8B8A8_UNORM, primaryPixels.data()));
+
+    HandleType secondaryHandle =
+        mFb->createColorBuffer(kSecondaryWidth, kSecondaryHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, secondaryHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(secondaryHandle));
+    std::vector<uint8_t> secondaryPixels(
+        static_cast<size_t>(kSecondaryWidth) * kSecondaryHeight * 4, 0);
+    for (size_t i = 0; i < secondaryPixels.size(); i += 4) {
+        secondaryPixels[i + 0] = 0;
+        secondaryPixels[i + 1] = 0;
+        secondaryPixels[i + 2] = 255;
+        secondaryPixels[i + 3] = 255;
+    }
+    EXPECT_TRUE(mFb->updateColorBuffer(secondaryHandle, 0, 0, kSecondaryWidth, kSecondaryHeight,
+                                       GfxstreamFormat::R8G8B8A8_UNORM, secondaryPixels.data()));
+
+    uint32_t createdSecondaryId = kSecondaryDisplayId;
+    ASSERT_EQ(0, mFb->createDisplay(&createdSecondaryId));
+    ASSERT_EQ(kSecondaryDisplayId, createdSecondaryId);
+    ASSERT_EQ(
+        0, mFb->setDisplayPose(kSecondaryDisplayId, 0, 0, kSecondaryWidth, kSecondaryHeight, 160));
+
+    struct PostContext {
+        int count = 0;
+        uint32_t displayId = 99;
+    } primaryPostCtx, secondaryPostCtx;
+
+    auto onPostCb = +[](void* context, uint32_t displayId, int /*width*/, int /*height*/,
+                        int /*ydir*/, int /*format*/, int /*type*/, unsigned char* /*pixels*/) {
+        auto* ctx = static_cast<PostContext*>(context);
+        ++ctx->count;
+        ctx->displayId = displayId;
+    };
+
+    mFb->setPostCallback(onPostCb, &primaryPostCtx, /*displayId=*/0, /*useBgraReadback=*/false);
+    mFb->setPostCallback(onPostCb, &secondaryPostCtx, kSecondaryDisplayId,
+                         /*useBgraReadback=*/false);
+
+    // Invalid handles fail closed and still fire postWithCallback's completion callback.
+    mFb->resetGuestPostedAFrame();
+    constexpr HandleType kInvalidHandle = 0xDEADu;
+    EXPECT_FALSE(mFb->post(kInvalidHandle));
+    EXPECT_FALSE(mFb->hasGuestPostedAFrame());
+    bool invalidCallbackFired = false;
+    mFb->postWithCallback(kInvalidHandle, [&](std::shared_future<void> waitForGpu) {
+        waitForGpu.wait();
+        invalidCallbackFired = true;
+    });
+    EXPECT_TRUE(invalidCallbackFired);
+    EXPECT_FALSE(mFb->hasGuestPostedAFrame());
+
+    // Bind secondary display first so MultiDisplay has an active secondary display when testing
+    // untracked primary ColorBuffers and Case 2 multi-display readbacks.
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(kSecondaryDisplayId, secondaryHandle));
+
+    // Untracked primary ColorBuffer defaults to display 0 even when secondary displays exist.
+    EXPECT_TRUE(mFb->post(untrackedPrimaryHandle));
+    EXPECT_TRUE(mFb->hasGuestPostedAFrame());
+    EXPECT_EQ(untrackedPrimaryHandle, mFb->getLastPostedColorBuffer());
+
+    // Tracked primary ColorBuffer (rcSetDisplayColorBuffer(0, ...) + rcFBPost) posts to display 0.
+    mFb->resetGuestPostedAFrame();
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(0, primaryHandle));
+    EXPECT_TRUE(mFb->post(primaryHandle));
+    EXPECT_TRUE(mFb->hasGuestPostedAFrame());
+    EXPECT_EQ(primaryHandle, mFb->getLastPostedColorBuffer());
+    if (!mUseSubWindow && mFb->asyncReadbackSupported()) {
+        mFb->flushReadPipeline(0);
+        mFb->flushReadPipeline(kSecondaryDisplayId);
+    }
+
+    const int primaryCountBeforeSecondaryPost = primaryPostCtx.count;
+    const int secondaryCountBeforeSecondaryPost = secondaryPostCtx.count;
+
+    // Simulate HWC3 CLIENT composition on passenger display 7: rcSetDisplayColorBuffer + rcFBPost.
+    mFb->resetGuestPostedAFrame();
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(kSecondaryDisplayId, secondaryHandle));
+    EXPECT_TRUE(mFb->post(secondaryHandle));
+    EXPECT_FALSE(mFb->hasGuestPostedAFrame());
+    EXPECT_EQ(primaryHandle, mFb->getLastPostedColorBuffer());
+
+    // postWithCallback on a secondary display also completes its callback without clobbering 0.
+    bool secondaryCallbackFired = false;
+    mFb->postWithCallback(secondaryHandle, [&](std::shared_future<void> waitForGpu) {
+        waitForGpu.wait();
+        secondaryCallbackFired = true;
+    });
+    EXPECT_TRUE(secondaryCallbackFired);
+    EXPECT_FALSE(mFb->hasGuestPostedAFrame());
+    EXPECT_EQ(primaryHandle, mFb->getLastPostedColorBuffer());
+
+    if (!mUseSubWindow) {
+        if (mFb->asyncReadbackSupported()) {
+            mFb->flushReadPipeline(0);
+            mFb->flushReadPipeline(kSecondaryDisplayId);
+        }
+        EXPECT_EQ(primaryCountBeforeSecondaryPost, primaryPostCtx.count);
+        EXPECT_EQ(secondaryCountBeforeSecondaryPost, secondaryPostCtx.count);
+    }
+
+    uint32_t boundSecondaryCb = 0;
+    ASSERT_EQ(0, mFb->getDisplayColorBuffer(kSecondaryDisplayId, &boundSecondaryCb));
+    EXPECT_EQ(secondaryHandle, boundSecondaryCb);
+
+    std::vector<uint8_t> readPrimary(static_cast<size_t>(mWidth) * mHeight * 4, 0);
+    mFb->readColorBuffer(mFb->getLastPostedColorBuffer(), 0, 0, mWidth, mHeight,
+                         GfxstreamFormat::R8G8B8A8_UNORM, readPrimary.data(), readPrimary.size());
+    EXPECT_EQ(255u, readPrimary[0]);
+    EXPECT_EQ(0u, readPrimary[2]);
+
+    std::vector<uint8_t> readSecondary(static_cast<size_t>(kSecondaryWidth) * kSecondaryHeight * 4,
+                                       0);
+    mFb->readColorBuffer(boundSecondaryCb, 0, 0, kSecondaryWidth, kSecondaryHeight,
+                         GfxstreamFormat::R8G8B8A8_UNORM, readSecondary.data(),
+                         readSecondary.size());
+    EXPECT_EQ(0u, readSecondary[0]);
+    EXPECT_EQ(255u, readSecondary[2]);
+
+#ifdef CONFIG_AEMU
+    unsigned int scrW = 0, scrH = 0;
+    std::vector<uint8_t> scrPrimary(static_cast<size_t>(mWidth) * mHeight * 4, 0);
+    size_t scrPrimaryBytes = scrPrimary.size();
+    ASSERT_EQ(0, mFb->getScreenshot(4, &scrW, &scrH, scrPrimary.data(), &scrPrimaryBytes,
+                                    /*displayId=*/0, mWidth, mHeight, 0, {{0, 0}, {0, 0}}));
+    EXPECT_EQ(255u, scrPrimary[0]);
+    EXPECT_EQ(0u, scrPrimary[2]);
+#endif
+
+    mFb->setPostCallback(nullptr, nullptr, kSecondaryDisplayId);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->setDisplayColorBuffer(0, 0);
+    mFb->destroyDisplay(kSecondaryDisplayId);
+    mFb->closeColorBuffer(secondaryHandle);
+    mFb->closeColorBuffer(primaryHandle);
+    mFb->closeColorBuffer(untrackedPrimaryHandle);
+}
+
+TEST_F(FrameBufferTest, PostPixelFoldOuterDisplay6AndIgnoresVirtualDisplay) {
+    const int kOuterDistinctWidth = 128;
+    const int kOuterDistinctHeight = 320;
+
+    HandleType innerHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, innerHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(innerHandle));
+
+    // Same-dimension outer handle verifies explicit display 6 ownership routing without heuristics.
+    HandleType outerSameSizeHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, outerSameSizeHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(outerSameSizeHandle));
+
+    HandleType outerDistinctHandle1 = mFb->createColorBuffer(
+        kOuterDistinctWidth, kOuterDistinctHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, outerDistinctHandle1);
+    EXPECT_EQ(0, mFb->openColorBuffer(outerDistinctHandle1));
+
+    HandleType outerDistinctHandle2 = mFb->createColorBuffer(
+        kOuterDistinctWidth, kOuterDistinctHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, outerDistinctHandle2);
+    EXPECT_EQ(0, mFb->openColorBuffer(outerDistinctHandle2));
+
+    HandleType virtualHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, virtualHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(virtualHandle));
+
+    uint32_t virtualDisplayId = 1;
+    ASSERT_EQ(0, mFb->createDisplay(&virtualDisplayId));
+    ASSERT_EQ(1u, virtualDisplayId);
+    ASSERT_EQ(0, mFb->setDisplayPose(1, 0, 0, mWidth, mHeight, 240));
+
+    uint32_t outerDisplayId = 6;
+    ASSERT_EQ(0, mFb->createDisplay(&outerDisplayId));
+    ASSERT_EQ(6u, outerDisplayId);
+    ASSERT_EQ(0, mFb->setDisplayPose(6, 0, 0, mWidth, mHeight, 420));
+
+    struct ScopedDisplayOps {
+        gfxstream_multi_display_ops saved = get_gfxstream_multi_display_operations();
+        ~ScopedDisplayOps() { set_gfxstream_multi_display_operations(saved); }
+    } scopedOps;
+    gfxstream_multi_display_ops pixelFoldOps = scopedOps.saved;
+    pixelFoldOps.is_pixel_fold = []() { return true; };
+    set_gfxstream_multi_display_operations(pixelFoldOps);
+
+    struct PostContext {
+        int count = 0;
+        uint32_t displayId = 99;
+    } innerCtx, outerCtx;
+
+    auto onPostCb = +[](void* context, uint32_t displayId, int /*width*/, int /*height*/,
+                        int /*ydir*/, int /*format*/, int /*type*/, unsigned char* /*pixels*/) {
+        auto* ctx = static_cast<PostContext*>(context);
+        ++ctx->count;
+        ctx->displayId = displayId;
+    };
+
+    mFb->setPostCallback(onPostCb, &innerCtx, /*displayId=*/0, /*useBgraReadback=*/false);
+    mFb->setPostCallback(onPostCb, &outerCtx, /*displayId=*/6, /*useBgraReadback=*/false);
+
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(0, innerHandle));
+    EXPECT_TRUE(mFb->post(innerHandle));
+    EXPECT_EQ(innerHandle, mFb->getLastPostedColorBuffer());
+    if (!mUseSubWindow && mFb->asyncReadbackSupported()) {
+        mFb->flushReadPipeline(0);
+    }
+    const int innerCountBeforeVirtual = innerCtx.count;
+
+    // Virtual display 1 CLIENT composition must not overwrite the foldable console window.
+    mFb->resetGuestPostedAFrame();
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(1, virtualHandle));
+    EXPECT_TRUE(mFb->post(virtualHandle));
+    EXPECT_FALSE(mFb->hasGuestPostedAFrame());
+    EXPECT_EQ(innerHandle, mFb->getLastPostedColorBuffer());
+    if (!mUseSubWindow) {
+        EXPECT_EQ(innerCountBeforeVirtual, innerCtx.count);
+        EXPECT_EQ(0, outerCtx.count);
+    }
+
+    // Outer display 6 CLIENT composition posts to display 6 even when matching display 0 size.
+    mFb->resetGuestPostedAFrame();
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(6, outerSameSizeHandle));
+    EXPECT_TRUE(mFb->post(outerSameSizeHandle));
+    EXPECT_TRUE(mFb->hasGuestPostedAFrame());
+    EXPECT_EQ(outerSameSizeHandle, mFb->getLastPostedColorBuffer());
+    if (!mUseSubWindow) {
+        if (mFb->asyncReadbackSupported()) {
+            mFb->flushReadPipeline(6);
+        }
+        EXPECT_EQ(innerCountBeforeVirtual, innerCtx.count);
+        EXPECT_GE(outerCtx.count, 1);
+        EXPECT_EQ(6u, outerCtx.displayId);
+    }
+
+    // Reconfigure outer display 6 to distinct dimensions and verify folded repost() still routes
+    // to m_onPost[6] even after MultiDisplay[6] rotates to the next swapchain buffer.
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/6);
+    ASSERT_EQ(0, mFb->setDisplayPose(6, 0, 0, kOuterDistinctWidth, kOuterDistinctHeight, 420));
+    outerCtx = {};
+    mFb->setPostCallback(onPostCb, &outerCtx, /*displayId=*/6, /*useBgraReadback=*/false);
+
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(6, outerDistinctHandle1));
+    EXPECT_TRUE(mFb->post(outerDistinctHandle1));
+    ASSERT_EQ(0, mFb->setDisplayColorBuffer(6, outerDistinctHandle2));
+    const int outerCountBeforeRepost = outerCtx.count;
+    EXPECT_TRUE(mFb->repost());
+    if (!mUseSubWindow) {
+        EXPECT_EQ(innerCountBeforeVirtual, innerCtx.count);
+        EXPECT_GT(outerCtx.count, outerCountBeforeRepost);
+        EXPECT_EQ(6u, outerCtx.displayId);
+    }
+
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/6);
+    mFb->setPostCallback(nullptr, nullptr, /*displayId=*/0);
+    mFb->setDisplayColorBuffer(0, 0);
+    mFb->destroyDisplay(6);
+    mFb->destroyDisplay(1);
+    mFb->closeColorBuffer(virtualHandle);
+    mFb->closeColorBuffer(outerDistinctHandle2);
+    mFb->closeColorBuffer(outerDistinctHandle1);
+    mFb->closeColorBuffer(outerSameSizeHandle);
     mFb->closeColorBuffer(innerHandle);
 }
 
