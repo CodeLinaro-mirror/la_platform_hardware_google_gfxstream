@@ -601,6 +601,118 @@ struct VkDecoderGlobalStateTestPeer {
         gfxstream::base::BumpPool pool;
         impl.on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
     }
+
+    void setDisableCoherentMemoryAndEmulate(bool enabled) {
+        impl.mTestFeatures.VulkanDisableCoherentMemoryAndEmulate.setEnabled(enabled);
+    }
+
+    void setAllocateHostVisibleAsUdmabuf(bool enabled) {
+        impl.mTestFeatures.VulkanAllocateHostVisibleAsUdmabuf.setEnabled(enabled);
+    }
+
+    void setDeviceContextId(VkDevice unboxedDevice, uint32_t contextId) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        impl.mDeviceInfo[unboxedDevice].virtioGpuContextId = contextId;
+    }
+
+    void registerDeviceAndQueueForSubmitTest(VulkanDispatch* deviceVk, VkDevice unboxedDevice,
+                                             Boxed<VkDevice> boxedDevice, VkQueue unboxedQueue,
+                                             Boxed<VkQueue> boxedQueue) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        DeviceInfo& devInfo = impl.mDeviceInfo[unboxedDevice];
+        devInfo.boxed = boxedDevice;
+        devInfo.deviceOpTracker = std::make_shared<DeviceOpTracker>(unboxedDevice, deviceVk);
+        devInfo.asyncWaitState = std::make_shared<AsyncDeviceWaitState>();
+
+        QueueInfo& queueInfo = impl.mQueueInfo[unboxedQueue];
+        queueInfo.device = unboxedDevice;
+        queueInfo.boxed = boxedQueue;
+        queueInfo.queueMutex = std::make_shared<std::mutex>();
+        queueInfo.pendingOps = std::make_shared<PhysicalQueuePendingOps>();
+    }
+
+    void registerMemoryForCoherentEmulationTest(VkDevice unboxedDevice, VkDeviceMemory unboxedMem,
+                                                void* ptr, VkDeviceSize size, bool needUnmap,
+                                                bool hasSharedMemory, bool tracked = true) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        MemoryInfo& memInfo = impl.mMemoryInfo[unboxedMem];
+        memInfo.device = unboxedDevice;
+        memInfo.ptr = ptr;
+        memInfo.size = size;
+        memInfo.needUnmap = needUnmap;
+        memInfo.isHostVisible = true;
+        if (hasSharedMemory) {
+            memInfo.sharedMemory.emplace("", 0);
+        }
+        if (tracked) {
+            impl.mDeviceInfo[unboxedDevice].emulatedCoherentMemories.insert(unboxedMem);
+        }
+    }
+
+    bool registerMemoryForGetBlobTest(VkDevice unboxedDevice, VkDeviceMemory unboxedMem, void* ptr,
+                                      VkDeviceSize size, bool needUnmap, uint64_t blobId,
+                                      uint32_t caching, bool withOpenSharedMemory,
+                                      std::optional<HandleType> boundColorBuffer = std::nullopt) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        MemoryInfo& memInfo = impl.mMemoryInfo[unboxedMem];
+        memInfo.device = unboxedDevice;
+        memInfo.ptr = ptr;
+        memInfo.size = size;
+        memInfo.needUnmap = needUnmap;
+        memInfo.isHostVisible = true;
+        memInfo.boundColorBuffer = boundColorBuffer;
+        memInfo.blobId = blobId;
+        memInfo.caching = caching;
+        if (withOpenSharedMemory) {
+            memInfo.sharedMemory.emplace("", 4096);
+            if (memInfo.sharedMemory->createNoMapping(0600) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool isTrackedEmulatedCoherent(VkDevice unboxedDevice, VkDeviceMemory unboxedMem) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        const auto* devInfo = gfxstream::base::find(impl.mDeviceInfo, unboxedDevice);
+        return devInfo && devInfo->emulatedCoherentMemories.count(unboxedMem) > 0;
+    }
+
+    VkResult getBlobGOOGLE(Boxed<VkDevice> boxedDevice, VkDeviceMemory unboxedMem) {
+        gfxstream::base::BumpPool pool;
+        return impl.on_vkGetBlobGOOGLE(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                       unboxedMem);
+    }
+
+    std::pair<uint64_t, bool> getMemoryHostmemIdAndMapped(VkDeviceMemory unboxedMem) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        const auto* info = gfxstream::base::find(impl.mMemoryInfo, unboxedMem);
+        if (!info) {
+            return {0, false};
+        }
+        return {info->hostmemId, info->virtioGpuMapped};
+    }
+
+    VkResult queueSubmit(Boxed<VkQueue> boxedQueue, uint32_t submitCount,
+                         const VkSubmitInfo* pSubmits, VkFence unboxedFence) {
+        return impl.on_vkQueueSubmit(nullptr, kInvalidSnapshotApiCallHandle, boxedQueue,
+                                     submitCount, pSubmits, unboxedFence);
+    }
+
+    VkResult queueWaitIdle(Boxed<VkQueue> boxedQueue) {
+        return impl.on_vkQueueWaitIdle(nullptr, kInvalidSnapshotApiCallHandle, boxedQueue);
+    }
+
+    VkResult getFenceStatus(Boxed<VkDevice> boxedDevice, VkFence unboxedFence) {
+        return impl.on_vkGetFenceStatus(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                        unboxedFence);
+    }
+
+    VkResult waitForFences(Boxed<VkDevice> boxedDevice, uint32_t fenceCount, const VkFence* pFences,
+                           VkBool32 waitAll, uint64_t timeout) {
+        return impl.on_vkWaitForFences(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                       fenceCount, pFences, waitAll, timeout);
+    }
 };
 
 namespace {
@@ -2467,6 +2579,222 @@ TEST(VkDecoderAsyncResetsTest, DecodesReplyLessResetOpcodes) {
     delete_VkFence(boxedFence);
     delete_VkDevice(boxedDevice);
 }
+
+TEST(VkDecoderGlobalStateCoherentEmulationTest,
+     FlushesOnSubmitAndInvalidatesOnWaitsForTrackedDriverMappedMemory) {
+    const size_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+    VkDecoderGlobalStateTestPeer peer;
+    peer.setDisableCoherentMemoryAndEmulate(true);
+
+    static std::vector<VkDeviceMemory> sFlushedMemories;
+    static std::vector<VkDeviceMemory> sInvalidatedMemories;
+    static std::vector<std::string> sSyncOrder;
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+
+    VulkanDispatch deviceVk = {};
+    deviceVk.vkFlushMappedMemoryRanges = [](VkDevice, uint32_t rangeCount,
+                                            const VkMappedMemoryRange* pRanges) -> VkResult {
+        for (uint32_t i = 0; i < rangeCount; ++i) {
+            sFlushedMemories.push_back(pRanges[i].memory);
+        }
+        sSyncOrder.push_back("flush");
+        return VK_SUCCESS;
+    };
+    deviceVk.vkInvalidateMappedMemoryRanges = [](VkDevice, uint32_t rangeCount,
+                                                 const VkMappedMemoryRange* pRanges) -> VkResult {
+        for (uint32_t i = 0; i < rangeCount; ++i) {
+            sInvalidatedMemories.push_back(pRanges[i].memory);
+        }
+        sSyncOrder.push_back("invalidate");
+        return VK_SUCCESS;
+    };
+    deviceVk.vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        return VK_SUCCESS;
+    };
+    deviceVk.vkQueueWaitIdle = [](VkQueue) -> VkResult { return VK_SUCCESS; };
+    deviceVk.vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_SUCCESS; };
+    deviceVk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32,
+                                  uint64_t) -> VkResult { return VK_SUCCESS; };
+    deviceVk.vkDestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {};
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xf001'0000ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
+    VkQueue unboxedQueue = reinterpret_cast<VkQueue>(0xf002'0000ULL);
+    Boxed<VkQueue> boxedQueue = new_boxed_VkQueue(unboxedQueue, &deviceVk);
+    VkFence unboxedFence = reinterpret_cast<VkFence>(0xf003'0000ULL);
+    Boxed<VkFence> boxedFence = new_boxed_non_dispatchable_VkFence(unboxedFence);
+
+    peer.registerDeviceAndQueueForSubmitTest(&deviceVk, unboxedDevice, boxedDevice, unboxedQueue,
+                                             boxedQueue);
+    peer.registerNotWaitableFence(unboxedDevice, &deviceVk, unboxedFence, boxedFence);
+
+    alignas(64) uint8_t driverMappedBuf[128] = {};
+    alignas(64) uint8_t preMappedSharedBuf[128] = {};
+    alignas(64) uint8_t untrackedBuf[128] = {};
+    VkDeviceMemory driverMappedMem = reinterpret_cast<VkDeviceMemory>(0xf010'0001ULL);
+    VkDeviceMemory preMappedSharedMem = reinterpret_cast<VkDeviceMemory>(0xf010'0002ULL);
+    VkDeviceMemory unmappedMem = reinterpret_cast<VkDeviceMemory>(0xf010'0003ULL);
+    VkDeviceMemory untrackedMem = reinterpret_cast<VkDeviceMemory>(0xf010'0004ULL);
+
+    peer.registerMemoryForCoherentEmulationTest(unboxedDevice, driverMappedMem, driverMappedBuf,
+                                                sizeof(driverMappedBuf), /*needUnmap=*/true,
+                                                /*hasSharedMemory=*/true, /*tracked=*/true);
+    peer.registerMemoryForCoherentEmulationTest(unboxedDevice, preMappedSharedMem,
+                                                preMappedSharedBuf, sizeof(preMappedSharedBuf),
+                                                /*needUnmap=*/false, /*hasSharedMemory=*/true,
+                                                /*tracked=*/true);
+    peer.registerMemoryForCoherentEmulationTest(unboxedDevice, unmappedMem, nullptr, 128,
+                                                /*needUnmap=*/false, /*hasSharedMemory=*/false,
+                                                /*tracked=*/true);
+    peer.registerMemoryForCoherentEmulationTest(unboxedDevice, untrackedMem, untrackedBuf,
+                                                sizeof(untrackedBuf), /*needUnmap=*/true,
+                                                /*hasSharedMemory=*/true, /*tracked=*/false);
+
+    ASSERT_EQ(VK_SUCCESS, peer.queueSubmit(boxedQueue, 0, nullptr, unboxedFence));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
+    EXPECT_TRUE(sInvalidatedMemories.empty());
+    EXPECT_EQ((std::vector<std::string>{"flush"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    ASSERT_EQ(VK_SUCCESS, peer.queueWaitIdle(boxedQueue));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sInvalidatedMemories);
+    EXPECT_EQ((std::vector<std::string>{"flush", "invalidate"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    ASSERT_EQ(VK_SUCCESS, peer.getFenceStatus(boxedDevice, unboxedFence));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sInvalidatedMemories);
+    EXPECT_EQ((std::vector<std::string>{"flush", "invalidate"}), sSyncOrder);
+
+    sFlushedMemories.clear();
+    sInvalidatedMemories.clear();
+    sSyncOrder.clear();
+    ASSERT_EQ(VK_SUCCESS, peer.waitForFences(boxedDevice, 1, &unboxedFence, VK_TRUE, 0));
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sFlushedMemories);
+    EXPECT_EQ((std::vector<VkDeviceMemory>{driverMappedMem}), sInvalidatedMemories);
+    EXPECT_EQ((std::vector<std::string>{"flush", "invalidate"}), sSyncOrder);
+
+    peer.clearDeviceAndFenceInfo(unboxedDevice);
+    delete_VkFence(boxedFence);
+    delete_VkQueue(boxedQueue);
+    delete_VkDevice(boxedDevice);
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+#if defined(__linux__)
+TEST(VkDecoderGlobalStateCoherentEmulationTest,
+     GetBlobSkipsDuplicateHostMappingOnDescriptorExportAndAssignsHostmemIdOnMappingPath) {
+    const size_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+    VkDecoderGlobalStateTestPeer peer;
+    VulkanDispatch deviceVk = {};
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xf001'1000ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
+    VkQueue unboxedQueue = reinterpret_cast<VkQueue>(0xf002'1000ULL);
+    Boxed<VkQueue> boxedQueue = new_boxed_VkQueue(unboxedQueue, &deviceVk);
+    peer.registerDeviceAndQueueForSubmitTest(&deviceVk, unboxedDevice, boxedDevice, unboxedQueue,
+                                             boxedQueue);
+    constexpr uint32_t kContextId = 7u;
+    peer.setDeviceContextId(unboxedDevice, kContextId);
+
+    // 1. Descriptor-export path (needUnmap == true, sharedMemory set): must register blob
+    // descriptor without adding a duplicate ExternalObjectManager mapping.
+    constexpr uint64_t kExportBlobId = 501u;
+    alignas(4096) uint8_t buf[4096] = {};
+    VkDeviceMemory exportMem = reinterpret_cast<VkDeviceMemory>(0xf010'1001ULL);
+    peer.setAllocateHostVisibleAsUdmabuf(true);
+    ASSERT_TRUE(peer.registerMemoryForGetBlobTest(unboxedDevice, exportMem, buf, sizeof(buf),
+                                                  /*needUnmap=*/true, kExportBlobId,
+                                                  MAP_CACHE_CACHED,
+                                                  /*withOpenSharedMemory=*/true));
+    ASSERT_EQ(VK_SUCCESS, peer.getBlobGOOGLE(boxedDevice, exportMem));
+    EXPECT_TRUE(ExternalObjectManager::get()
+                    ->removeBlobDescriptorInfo(kContextId, kExportBlobId)
+                    .has_value());
+    EXPECT_FALSE(
+        ExternalObjectManager::get()->removeMapping(kContextId, kExportBlobId).has_value());
+    EXPECT_EQ(std::make_pair(uint64_t{0}, false), peer.getMemoryHostmemIdAndMapped(exportMem));
+
+    // 2. Host-mapping else path (needUnmap == true, no sharedMemory): must register mapping and
+    // record hostmemId = blobId.
+    constexpr uint64_t kMapBlobId = 502u;
+    alignas(4096) uint8_t buf2[4096] = {};
+    VkDeviceMemory mapMem = reinterpret_cast<VkDeviceMemory>(0xf010'1002ULL);
+    peer.setAllocateHostVisibleAsUdmabuf(false);
+    ASSERT_TRUE(peer.registerMemoryForGetBlobTest(unboxedDevice, mapMem, buf2, sizeof(buf2),
+                                                  /*needUnmap=*/true, kMapBlobId, MAP_CACHE_CACHED,
+                                                  /*withOpenSharedMemory=*/false));
+    ASSERT_EQ(VK_SUCCESS, peer.getBlobGOOGLE(boxedDevice, mapMem));
+    auto removedMap = ExternalObjectManager::get()->removeMapping(kContextId, kMapBlobId);
+    ASSERT_TRUE(removedMap.has_value());
+    EXPECT_EQ(buf2, removedMap->addr);
+    EXPECT_EQ(std::make_pair(kMapBlobId, true), peer.getMemoryHostmemIdAndMapped(mapMem));
+
+    peer.clearAll();
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST(VkDecoderGlobalStateCoherentEmulationTest,
+     GetBlobLazilyMapsHostVisibleBlobAndSkipsBoundColorBuffer) {
+    const size_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+    VkDecoderGlobalStateTestPeer peer;
+    peer.setDisableCoherentMemoryAndEmulate(true);
+    peer.setAllocateHostVisibleAsUdmabuf(true);
+
+    alignas(64) static uint8_t sBlobBuf[4096] = {};
+    static std::vector<VkDeviceMemory> sMappedMemories;
+    sMappedMemories.clear();
+
+    VulkanDispatch deviceVk = {};
+    deviceVk.vkMapMemory = [](VkDevice, VkDeviceMemory mem, VkDeviceSize, VkDeviceSize,
+                              VkMemoryMapFlags, void** ppData) -> VkResult {
+        sMappedMemories.push_back(mem);
+        *ppData = sBlobBuf;
+        return VK_SUCCESS;
+    };
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xf001'2000ULL);
+    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
+    VkQueue unboxedQueue = reinterpret_cast<VkQueue>(0xf002'2000ULL);
+    Boxed<VkQueue> boxedQueue = new_boxed_VkQueue(unboxedQueue, &deviceVk);
+    peer.registerDeviceAndQueueForSubmitTest(&deviceVk, unboxedDevice, boxedDevice, unboxedQueue,
+                                             boxedQueue);
+    constexpr uint32_t kContextId = 9u;
+    peer.setDeviceContextId(unboxedDevice, kContextId);
+
+    VkDeviceMemory blobMem = reinterpret_cast<VkDeviceMemory>(0xf010'2001ULL);
+    VkDeviceMemory cbMem = reinterpret_cast<VkDeviceMemory>(0xf010'2002ULL);
+    ASSERT_TRUE(peer.registerMemoryForGetBlobTest(unboxedDevice, blobMem, nullptr, 4096,
+                                                  /*needUnmap=*/false, 601u, MAP_CACHE_CACHED,
+                                                  /*withOpenSharedMemory=*/true));
+    ASSERT_TRUE(peer.registerMemoryForGetBlobTest(unboxedDevice, cbMem, nullptr, 4096,
+                                                  /*needUnmap=*/false, 602u, MAP_CACHE_CACHED,
+                                                  /*withOpenSharedMemory=*/true,
+                                                  /*boundColorBuffer=*/HandleType{77}));
+
+    // Regular host-visible blob lazily maps on vkGetBlobGOOGLE and enters per-device tracking.
+    ASSERT_EQ(VK_SUCCESS, peer.getBlobGOOGLE(boxedDevice, blobMem));
+    EXPECT_TRUE(ExternalObjectManager::get()->removeBlobDescriptorInfo(kContextId, 601u).has_value());
+    EXPECT_EQ((std::vector<VkDeviceMemory>{blobMem}), sMappedMemories);
+    EXPECT_TRUE(peer.isTrackedEmulatedCoherent(unboxedDevice, blobMem));
+
+    // Bound ColorBuffer scanout allocation is not host-mapped or tracked for coherent sync.
+    sMappedMemories.clear();
+    ASSERT_EQ(VK_SUCCESS, peer.getBlobGOOGLE(boxedDevice, cbMem));
+    EXPECT_TRUE(ExternalObjectManager::get()->removeBlobDescriptorInfo(kContextId, 602u).has_value());
+    EXPECT_TRUE(sMappedMemories.empty());
+    EXPECT_FALSE(peer.isTrackedEmulatedCoherent(unboxedDevice, cbMem));
+
+    peer.clearAll();
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+#endif
 
 }  // namespace
 }  // namespace vk
