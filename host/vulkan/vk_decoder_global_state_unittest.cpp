@@ -658,6 +658,50 @@ struct VkDecoderGlobalStateTestPeer {
         const auto& set = impl.mCommandBufferInfo.at(unboxedCmdBuf).renderedShadowImages;
         return set.find(optimalImage) != set.end();
     }
+
+    void registerMappedMemoryForTest(VkDeviceMemory unboxedMemory, void* hostPtr,
+                                     VkDeviceSize size) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        MemoryInfo info = {};
+        info.ptr = hostPtr;
+        info.size = size;
+        impl.mMemoryInfo[unboxedMemory] = std::move(info);
+    }
+
+    void setGlDirectMemEnabledForTest(bool enabled) {
+        impl.mTestFeatures.GlDirectMem.setEnabled(enabled);
+    }
+
+    void setUseOldMemoryCleanupPathForTest(bool enabled) {
+        impl.mUseOldMemoryCleanupPath = enabled;
+    }
+
+    void* memoryPageAlignedHva(VkDeviceMemory unboxedMemory) {
+        std::lock_guard<std::mutex> lock(impl.mMutex);
+        return impl.mMemoryInfo.at(unboxedMemory).pageAlignedHva;
+    }
+
+    VkResult mapMemoryForTest(Boxed<VkDevice> boxedDevice, VkDeviceMemory unboxedMemory,
+                              VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags,
+                              void** ppData) {
+        gfxstream::base::BumpPool pool;
+        return impl.on_vkMapMemory(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, unboxedMemory,
+                                   offset, size, flags, ppData);
+    }
+
+    VkResult mapMemory2ForTest(Boxed<VkDevice> boxedDevice, const VkMemoryMapInfo* pMemoryMapInfo,
+                               void** ppData) {
+        gfxstream::base::BumpPool pool;
+        return impl.on_vkMapMemory2(&pool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                    pMemoryMapInfo, ppData);
+    }
+
+    VkResult mapMemoryIntoAddressSpaceForTest(Boxed<VkDevice> boxedDevice,
+                                              VkDeviceMemory unboxedMemory, uint64_t* pAddress) {
+        gfxstream::base::BumpPool pool;
+        return impl.on_vkMapMemoryIntoAddressSpaceGOOGLE(&pool, kInvalidSnapshotApiCallHandle,
+                                                         boxedDevice, unboxedMemory, pAddress);
+    }
 };
 
 namespace {
@@ -3906,6 +3950,154 @@ TEST(VkDecoderGlobalStateShadowImageBarrierTest,
         }
     }
     EXPECT_EQ(nullptr, VkDecoderGlobalState::tryGet());
+}
+
+TEST(VkDecoderGlobalStateMemoryMapRedactionTest, MapMemoryReturnsSentinelInsteadOfHostVa) {
+    VkDecoderGlobalStateTestPeer peer;
+    constexpr VkDeviceSize kMemorySize = 256;
+    alignas(16) uint8_t backing[kMemorySize] = {};
+    const VkDeviceMemory mappedMemory = reinterpret_cast<VkDeviceMemory>(0xb001'0000ULL);
+    const VkDeviceMemory unmappedMemory = reinterpret_cast<VkDeviceMemory>(0xb002'0000ULL);
+    const VkDeviceMemory unknownMemory = reinterpret_cast<VkDeviceMemory>(0xb003'0000ULL);
+    const Boxed<VkDevice> dummyDevice(VK_NULL_HANDLE);
+    void* const expectedSentinel = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+
+    peer.registerMappedMemoryForTest(mappedMemory, backing, kMemorySize);
+    peer.registerMappedMemoryForTest(unmappedMemory, nullptr, kMemorySize);
+
+    // Offset 0 returns a non-null sentinel instead of the backing host pointer.
+    void* outData = nullptr;
+    EXPECT_EQ(VK_SUCCESS, peer.mapMemoryForTest(dummyDevice, mappedMemory, /*offset=*/0,
+                                                kMemorySize, /*flags=*/0, &outData));
+    EXPECT_EQ(expectedSentinel, outData);
+    EXPECT_NE(static_cast<void*>(backing), outData);
+
+    // Non-zero offsets within [0, kMemorySize] also return the sentinel.
+    outData = nullptr;
+    EXPECT_EQ(VK_SUCCESS, peer.mapMemoryForTest(dummyDevice, mappedMemory, /*offset=*/64,
+                                                /*size=*/64, /*flags=*/0, &outData));
+    EXPECT_EQ(expectedSentinel, outData);
+    EXPECT_NE(static_cast<void*>(backing + 64), outData);
+
+    outData = nullptr;
+    EXPECT_EQ(VK_SUCCESS, peer.mapMemoryForTest(dummyDevice, mappedMemory, kMemorySize,
+                                                /*size=*/0, /*flags=*/0, &outData));
+    EXPECT_EQ(expectedSentinel, outData);
+
+    // Internal host pointer lookup must remain intact for host-side consumers.
+    EXPECT_EQ(backing, peer.impl.getMappedHostPointer(mappedMemory));
+
+    // Invalid inputs fail without overwriting *ppData.
+    void* const untouched = reinterpret_cast<void*>(static_cast<uintptr_t>(0xdead));
+    outData = untouched;
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              peer.mapMemoryForTest(dummyDevice, mappedMemory, kMemorySize + 1, /*size=*/1,
+                                    /*flags=*/0, &outData));
+    EXPECT_EQ(untouched, outData);
+
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              peer.mapMemoryForTest(dummyDevice, mappedMemory, /*offset=*/0, kMemorySize,
+                                    /*flags=*/0, nullptr));
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              peer.mapMemoryForTest(dummyDevice, unmappedMemory, /*offset=*/0, kMemorySize,
+                                    /*flags=*/0, &outData));
+    EXPECT_EQ(untouched, outData);
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              peer.mapMemoryForTest(dummyDevice, unknownMemory, /*offset=*/0, kMemorySize,
+                                    /*flags=*/0, &outData));
+    EXPECT_EQ(untouched, outData);
+}
+
+TEST(VkDecoderGlobalStateMemoryMapRedactionTest, MapMemory2ReturnsSentinelInsteadOfHostVa) {
+    VkDecoderGlobalStateTestPeer peer;
+    constexpr VkDeviceSize kMemorySize = 256;
+    alignas(16) uint8_t backing[kMemorySize] = {};
+    const VkDeviceMemory mappedMemory = reinterpret_cast<VkDeviceMemory>(0xb004'0000ULL);
+    const Boxed<VkDevice> dummyDevice(VK_NULL_HANDLE);
+    void* const expectedSentinel = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+
+    peer.registerMappedMemoryForTest(mappedMemory, backing, kMemorySize);
+
+    VkMemoryMapInfo mapInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .memory = mappedMemory,
+        .offset = 32,
+        .size = 64,
+    };
+    void* outData = nullptr;
+    EXPECT_EQ(VK_SUCCESS, peer.mapMemory2ForTest(dummyDevice, &mapInfo, &outData));
+    EXPECT_EQ(expectedSentinel, outData);
+    EXPECT_NE(static_cast<void*>(backing + 32), outData);
+
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED, peer.mapMemory2ForTest(dummyDevice, nullptr, &outData));
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED, peer.mapMemory2ForTest(dummyDevice, &mapInfo, nullptr));
+
+    mapInfo.offset = kMemorySize + 1;
+    void* const untouched = reinterpret_cast<void*>(static_cast<uintptr_t>(0xbeef));
+    outData = untouched;
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED, peer.mapMemory2ForTest(dummyDevice, &mapInfo, &outData));
+    EXPECT_EQ(untouched, outData);
+}
+
+TEST(VkDecoderGlobalStateMemoryMapRedactionTest, MapMemoryIntoAddressSpaceStripsUpperHostVaBits) {
+    VkDecoderGlobalStateTestPeer peer;
+    peer.setGlDirectMemEnabledForTest(true);
+    peer.setUseOldMemoryCleanupPathForTest(true);
+
+    VulkanDispatch devVk = {};
+    const VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xb010'0000ULL);
+    const Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &devVk);
+
+    const VkDeviceMemory alignedMem = reinterpret_cast<VkDeviceMemory>(0xb011'0000ULL);
+    const VkDeviceMemory unalignedMemA = reinterpret_cast<VkDeviceMemory>(0xb012'0000ULL);
+    const VkDeviceMemory unalignedMemB = reinterpret_cast<VkDeviceMemory>(0xb013'0000ULL);
+    constexpr uintptr_t kBaseA = sizeof(uintptr_t) >= 8
+                                     ? static_cast<uintptr_t>(0x7f12'3456'0000ULL)
+                                     : static_cast<uintptr_t>(0x1234'0000ULL);
+    constexpr uintptr_t kBaseB = sizeof(uintptr_t) >= 8
+                                     ? static_cast<uintptr_t>(0x5555'abcd'0000ULL)
+                                     : static_cast<uintptr_t>(0x5678'0000ULL);
+    void* const alignedHostPtr = reinterpret_cast<void*>(kBaseA);
+    void* const unalignedHostPtrA = reinterpret_cast<void*>(kBaseA + 0x240);
+    void* const unalignedHostPtrB = reinterpret_cast<void*>(kBaseB + 0x240);
+    peer.registerMappedMemoryForTest(alignedMem, alignedHostPtr, 4096);
+    peer.registerMappedMemoryForTest(unalignedMemA, unalignedHostPtrA, 4096);
+    peer.registerMappedMemoryForTest(unalignedMemB, unalignedHostPtrB, 4096);
+
+    // Null pAddress fails safely without crashing.
+    EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+              peer.mapMemoryIntoAddressSpaceForTest(boxedDevice, alignedMem, nullptr));
+
+    // Page-aligned memory returns sub-page offset 0 with all upper host VA bits stripped.
+    uint64_t address = 0x2000'0000ULL;
+    EXPECT_EQ(VK_SUCCESS, peer.mapMemoryIntoAddressSpaceForTest(boxedDevice, alignedMem, &address));
+    EXPECT_EQ(0ULL, address);
+
+    // Unaligned memories with different upper host VAs and the same sub-page offset return only
+    // that offset relative to pageAlignedHva (no upper host VA bits leaked).
+    uint64_t unalignedAddressA = 0x3000'0000ULL;
+    uint64_t unalignedAddressB = 0x3100'0000ULL;
+    EXPECT_EQ(VK_SUCCESS, peer.mapMemoryIntoAddressSpaceForTest(boxedDevice, unalignedMemA,
+                                                                &unalignedAddressA));
+    EXPECT_EQ(VK_SUCCESS, peer.mapMemoryIntoAddressSpaceForTest(boxedDevice, unalignedMemB,
+                                                                &unalignedAddressB));
+    EXPECT_EQ(0x240ULL, unalignedAddressA);
+    EXPECT_EQ(static_cast<uint64_t>(
+                  reinterpret_cast<uintptr_t>(unalignedHostPtrA) -
+                  reinterpret_cast<uintptr_t>(peer.memoryPageAlignedHva(unalignedMemA))),
+              unalignedAddressA);
+    EXPECT_EQ(unalignedAddressA, unalignedAddressB);
+
+    // Unknown memory returns error and leaves *pAddress untouched.
+    const VkDeviceMemory unknownMem = reinterpret_cast<VkDeviceMemory>(0xb014'0000ULL);
+    uint64_t unknownAddress = 0x4000'0000ULL;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
+              peer.mapMemoryIntoAddressSpaceForTest(boxedDevice, unknownMem, &unknownAddress));
+    EXPECT_EQ(0x4000'0000ULL, unknownAddress);
+
+    delete_VkDevice(boxedDevice);
 }
 
 }  // namespace
