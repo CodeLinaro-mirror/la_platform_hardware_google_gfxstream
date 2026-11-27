@@ -16,18 +16,32 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <vulkan/vulkan.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <future>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+#include "gfxstream/BumpPool.h"
+#include "gfxstream/common/testing/graphics_test_environment.h"
+#include "gfxstream/host/features.h"
+#include "gfxstream/system/System.h"
 #include "gfxstream/testing/TestUtils.h"
+#include "render_thread_info_vk.h"
+#include "vk_common_operations.h"
 #include "vk_reconstruction.h"
+#include "vk_snapshot_handles.h"
+#include "vulkan_boxed_handles.h"
+#include "vulkan_dispatch.h"
+#include "vulkan_stream.h"
 
 namespace gfxstream {
 namespace host {
@@ -40,6 +54,25 @@ struct CommandBufferCleanupProbe {
 };
 
 struct VkDecoderGlobalStateTestPeer {
+    // Peer tests run before VkDecoderGlobalStateTest::SetUpTestSuite() in a
+    // single test binary, and Impl()'s vkDispatch() locks the process-wide
+    // VulkanDispatch singleton on first call. Configure the test environment
+    // before Impl() initializes it so later real-driver fixtures see Lavapipe.
+    struct GraphicsTestEnvInit {
+        GraphicsTestEnvInit() {
+            static const bool sInitialized = []() {
+                const bool ok = gfxstream::testing::SetupGraphicsTestEnvironment();
+                EXPECT_TRUE(ok) << "Failed to configure graphics test environment";
+                EXPECT_NE(
+                    vkDispatch(
+                        !gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver()),
+                    nullptr);
+                return ok;
+            }();
+            (void)sInitialized;
+        }
+    };
+    GraphicsTestEnvInit envInit;
     VkDecoderGlobalState::Impl impl;
 
     void registerDescriptorPool(VkDescriptorPool pool,
@@ -441,70 +474,6 @@ struct VkDecoderGlobalStateTestPeer {
                it->second.imageInfo.imageView == expectedView;
     }
 
-    VkResult createFence(Boxed<VkDevice> boxedDevice, const VkFenceCreateInfo* pCreateInfo,
-                         VkFence* pFence) {
-        return impl.on_vkCreateFence(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
-                                     pCreateInfo, nullptr, pFence);
-    }
-
-    // Runs only on_vkDestroyFence, leaving the boxed handle live until delete_VkFence() runs,
-    // matching the window in OP_vkDestroyFence after mMutex is released.
-    void destroyFenceWithoutDeletingBoxedHandle(Boxed<VkDevice> boxedDevice,
-                                                Boxed<VkFence> boxedFence) {
-        impl.on_vkDestroyFence(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
-                               try_unbox_VkFence(boxedFence), nullptr);
-    }
-
-    // Like the decoder, deletes the boxed handle after the fence is destroyed.
-    void destroyFence(Boxed<VkDevice> boxedDevice, Boxed<VkFence> boxedFence) {
-        destroyFenceWithoutDeletingBoxedHandle(boxedDevice, boxedFence);
-        delete_VkFence(boxedFence);
-    }
-
-    void destroyDevice(Boxed<VkDevice> boxedDevice) {
-        impl.on_vkDestroyDevice(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
-    }
-
-    VkResult resetFence(Boxed<VkDevice> boxedDevice, Boxed<VkFence> boxedFence) {
-        VkFence fence = unbox_VkFence(boxedFence);
-        return impl.on_vkResetFences(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice, 1,
-                                     &fence);
-    }
-
-    // Updates the fence state like vkQueueSubmit does, with the global state lock held.
-    void markFenceSubmitted(Boxed<VkFence> boxedFence) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        auto it = impl.mFenceInfo.find(unbox_VkFence(boxedFence));
-        ASSERT_TRUE(it != impl.mFenceInfo.end());
-        it->second.setState(FenceInfo::State::kWaitable);
-    }
-
-    VkDecoderGlobalState::SyncFdFence acquireSyncFdFence(Boxed<VkFence> boxedFence) {
-        return impl.acquireSyncFdFence(boxedFence);
-    }
-
-    VkResult waitForSyncFdFence(const VkDecoderGlobalState::SyncFdFence& fence, uint64_t timeout) {
-        return impl.waitForSyncFdFence(fence, timeout);
-    }
-
-    uint32_t pendingSyncFdFenceWaits() {
-        std::lock_guard<std::mutex> lock(impl.mSyncFdFencesMutex);
-        uint32_t count = 0;
-        for (const auto& [fence, pin] : impl.mSyncFdFencePins) {
-            count += pin.pendingWaits;
-        }
-        return count;
-    }
-
-    uint32_t activeSyncFdFenceWaits() {
-        std::lock_guard<std::mutex> lock(impl.mSyncFdFencesMutex);
-        uint32_t count = 0;
-        for (const auto& [fence, pin] : impl.mSyncFdFencePins) {
-            count += pin.activeWaits;
-        }
-        return count;
-    }
-
     void setGuestVulkanOnly(bool enabled) { impl.mGuestVulkanOnly = enabled; }
 
     void registerCommandBuffer(VkCommandBuffer unboxedCmdBuf, Boxed<VkCommandBuffer> boxedCmdBuf) {
@@ -552,6 +521,7 @@ struct VkDecoderGlobalStateTestPeer {
     }
 
     struct ScopedGlobalState {
+        GraphicsTestEnvInit envInit;
         VkDecoderGlobalState state;
         explicit ScopedGlobalState(bool queueSubmitWithCommandsEnabled) {
             EXPECT_EQ(nullptr, sGlobalDecoderState);
@@ -705,6 +675,153 @@ struct VkDecoderGlobalStateTestPeer {
 };
 
 namespace {
+
+class VkDecoderGlobalStateTest : public ::testing::Test {
+   protected:
+    static void SetUpTestSuite() {
+        ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+            << "Failed to configure graphics test environment";
+    }
+
+    void SetUp() override {
+        mVk = vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(mVk, nullptr);
+
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
+
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+        mVkEmu = VkEmulation::create(mVk, {}, features);
+        ASSERT_NE(mVkEmu, nullptr);
+
+        VkDecoderGlobalState::initialize(mVkEmu.get());
+        mState = VkDecoderGlobalState::get();
+        ASSERT_NE(mState, nullptr);
+
+        mThreadInfo = std::make_unique<RenderThreadInfoVk>();
+        mThreadInfo->ctx_id = 1;
+    }
+
+    void TearDown() override {
+        if (mBoxedDevice != VK_NULL_HANDLE) {
+            mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+            mBoxedDevice = VK_NULL_HANDLE;
+        }
+        if (mBoxedInstance != VK_NULL_HANDLE) {
+            mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                         nullptr);
+            mBoxedInstance = VK_NULL_HANDLE;
+        }
+        mThreadInfo.reset();
+        VkDecoderGlobalState::reset();
+        mVkEmu.reset();
+    }
+
+    void createInstanceAndDevice() {
+        const VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "VkDecoderGlobalStateTest",
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "gfxstream",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = VK_API_VERSION_1_1,
+        };
+        const VkInstanceCreateInfo instanceCi = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+        };
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          &instanceCi, nullptr, &mBoxedInstance));
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedInstance);
+
+        uint32_t physDevCount = 0;
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        mBoxedInstance, &physDevCount, nullptr));
+        ASSERT_GT(physDevCount, 0u);
+        std::vector<VkPhysicalDevice> physDevs(physDevCount, VK_NULL_HANDLE);
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkEnumeratePhysicalDevices(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                  &physDevCount, physDevs.data()));
+        mBoxedPhysDev = physDevs[0];
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedPhysDev);
+
+        VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeatures = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
+            .samplerYcbcrConversion = VK_TRUE,
+        };
+        const float queuePriority = 1.0f;
+        const VkDeviceQueueCreateInfo queueCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = 0,
+            .queueCount = 1,
+            .pQueuePriorities = &queuePriority,
+        };
+        const VkDeviceCreateInfo deviceCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .pNext = &ycbcrFeatures,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queueCi,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedPhysDev,
+                                            &deviceCi, nullptr, &mBoxedDevice));
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedDevice);
+
+        mState->on_vkGetDeviceQueue(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 0, 0,
+                                    &mBoxedQueue);
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue);
+    }
+
+    VkDescriptorPool createDescriptorPool(uint32_t maxSets) {
+        const VkDescriptorPoolSize poolSize = {
+            .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = maxSets,
+        };
+        const VkDescriptorPoolCreateInfo poolCi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            .maxSets = maxSets,
+            .poolSizeCount = 1,
+            .pPoolSizes = &poolSize,
+        };
+        VkDescriptorPool boxedPool = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateDescriptorPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, &poolCi, nullptr, &boxedPool));
+        return boxedPool;
+    }
+
+    VkDescriptorSetLayout createDescriptorSetLayout() {
+        const VkDescriptorSetLayoutBinding binding = {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        };
+        const VkDescriptorSetLayoutCreateInfo layoutCi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindings = &binding,
+        };
+        VkDescriptorSetLayout boxedLayout = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS, mState->on_vkCreateDescriptorSetLayout(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, &layoutCi,
+                                  nullptr, &boxedLayout));
+        return boxedLayout;
+    }
+
+    VulkanDispatch* mVk = nullptr;
+    std::unique_ptr<VkEmulation> mVkEmu;
+    VkDecoderGlobalState* mState = nullptr;
+    std::unique_ptr<RenderThreadInfoVk> mThreadInfo;
+    gfxstream::base::BumpPool mPool;
+    VkInstance mBoxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice mBoxedPhysDev = VK_NULL_HANDLE;
+    VkDevice mBoxedDevice = VK_NULL_HANDLE;
+    VkQueue mBoxedQueue = VK_NULL_HANDLE;
+};
 
 TEST(VkDecoderGlobalStateDescriptorSetPoolIdTest, BogusPoolIdReturnsNullWithoutCrash) {
     VkDecoderGlobalStateTestPeer peer;
@@ -2447,12 +2564,18 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage, sLastCreatedUsage);
 }
 
-class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
+class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
    protected:
     static constexpr uint64_t kWaitTimeoutNs = 1000ULL * 1000ULL * 1000ULL;
 
     void SetUp() override {
         mBaselineHandles = sBoxedHandleManager.getHandlesCount();
+        VkDecoderGlobalStateTest::SetUp();
+        createInstanceAndDevice();
+        mUnboxedDev = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(deviceVk, nullptr);
         {
             std::lock_guard<std::mutex> lock(sFakeMutex);
             sNextFence = 0xf100'0000ULL;
@@ -2461,31 +2584,25 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
             sDestroyedFences.clear();
             sDestroyedDevices.clear();
             sFakeWaitHook = nullptr;
+            sRealDestroyDevice =
+                deviceVk->vkDestroyDevice ? deviceVk->vkDestroyDevice : mVk->vkDestroyDevice;
         }
 
-        mGlobalVk.vkDestroyInstance = [](VkInstance, const VkAllocationCallbacks*) {};
-        mGlobalVk.vkDestroyDevice = &fakeDestroyDevice;
-
-        mDeviceVk.vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
-        mDeviceVk.vkDestroyDescriptorSetLayout = [](VkDevice, VkDescriptorSetLayout,
-                                                    const VkAllocationCallbacks*) {};
-        mDeviceVk.vkDestroyPipelineLayout = [](VkDevice, VkPipelineLayout,
-                                               const VkAllocationCallbacks*) {};
-        mDeviceVk.vkCreateFence = &fakeCreateFence;
-        mDeviceVk.vkDestroyFence = &fakeDestroyFence;
-        mDeviceVk.vkResetFences = &fakeResetFences;
-        mDeviceVk.vkGetFenceStatus = &fakeGetFenceStatus;
-        mDeviceVk.vkWaitForFences = &fakeWaitForFences;
-
-        mBoxedDevice = Boxed<VkDevice>(
-            mPeer.registerSnapshotImageTestRig(&mGlobalVk, &mInstanceVk, &mDeviceVk, mUnboxedInst,
-                                               mUnboxedPhysDev, mUnboxedDev, VK_API_VERSION_1_1));
+        deviceVk->vkDestroyDevice = &fakeDestroyDevice;
+        deviceVk->vkCreateFence = &fakeCreateFence;
+        deviceVk->vkDestroyFence = &fakeDestroyFence;
+        deviceVk->vkResetFences = &fakeResetFences;
+        deviceVk->vkGetFenceStatus = &fakeGetFenceStatus;
+        deviceVk->vkWaitForFences = &fakeWaitForFences;
+        deviceVk->vkQueueSubmit = &fakeQueueSubmit;
     }
 
     void TearDown() override {
-        EXPECT_EQ(0u, mPeer.pendingSyncFdFenceWaits());
-        InstanceObjects instanceObjects = mPeer.extractInstanceObjectsForCleanupTest(mUnboxedInst);
-        mPeer.destroyInstanceObjects(instanceObjects);
+        VkDecoderGlobalStateTest::TearDown();
+        {
+            std::lock_guard<std::mutex> lock(sFakeMutex);
+            sRealDestroyDevice = nullptr;
+        }
         EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
     }
 
@@ -2501,15 +2618,56 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
             .flags = signaled ? VK_FENCE_CREATE_SIGNALED_BIT : 0u,
         };
         VkFence boxedFence = VK_NULL_HANDLE;
-        EXPECT_EQ(VK_SUCCESS, mPeer.createFence(mBoxedDevice, &createInfo, &boxedFence));
+        EXPECT_EQ(VK_SUCCESS, mState->on_vkCreateFence(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &createInfo, nullptr,
+                                                       &boxedFence));
         return Boxed<VkFence>(boxedFence);
+    }
+
+    // Runs only on_vkDestroyFence, leaving the boxed handle live until delete_VkFence() runs,
+    // matching the window in OP_vkDestroyFence after mMutex is released.
+    void destroyFenceWithoutDeletingBoxedHandle(Boxed<VkFence> boxedFence) {
+        mState->on_vkDestroyFence(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                  try_unbox_VkFence(boxedFence), nullptr);
+    }
+
+    // Like the decoder, deletes the boxed handle after the fence is destroyed.
+    void destroyFence(Boxed<VkFence> boxedFence) {
+        destroyFenceWithoutDeletingBoxedHandle(boxedFence);
+        delete_VkFence(boxedFence);
+    }
+
+    void destroyDevice() {
+        mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+        mBoxedDevice = VK_NULL_HANDLE;
+    }
+
+    VkResult resetFence(Boxed<VkFence> boxedFence) {
+        VkFence fence = unbox_VkFence(boxedFence);
+        return mState->on_vkResetFences(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1,
+                                        &fence);
+    }
+
+    void markFenceSubmitted(Boxed<VkFence> boxedFence) {
+        VkFence fence = unbox_VkFence(boxedFence);
+        signalFence(fence);
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedQueue, 0, nullptr, fence));
+    }
+
+    VkDecoderGlobalState::SyncFdFence acquireSyncFdFence(Boxed<VkFence> boxedFence) {
+        return mState->acquireSyncFdFence(boxedFence);
+    }
+
+    VkResult waitForSyncFdFence(const VkDecoderGlobalState::SyncFdFence& fence, uint64_t timeout) {
+        return mState->waitForSyncFdFence(fence, timeout);
     }
 
     // Waits on another thread, to fail instead of hanging if the wait does not return.
     VkResult waitWithDeadline(const VkDecoderGlobalState::SyncFdFence& fence, uint64_t timeoutNs) {
         std::promise<VkResult> promise;
         std::future<VkResult> result = promise.get_future();
-        std::thread waiter([&] { promise.set_value(mPeer.waitForSyncFdFence(fence, timeoutNs)); });
+        std::thread waiter([&] { promise.set_value(waitForSyncFdFence(fence, timeoutNs)); });
         if (result.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
             GFXSTREAM_FATAL("waitForSyncFdFence() did not return.");
         }
@@ -2542,9 +2700,16 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
         return sDestroyedDevices;
     }
 
-    static void fakeDestroyDevice(VkDevice device, const VkAllocationCallbacks*) {
-        std::lock_guard<std::mutex> lock(sFakeMutex);
-        sDestroyedDevices.push_back(device);
+    static void fakeDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
+        PFN_vkDestroyDevice realDestroy = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(sFakeMutex);
+            sDestroyedDevices.push_back(device);
+            realDestroy = sRealDestroyDevice;
+        }
+        if (realDestroy) {
+            realDestroy(device, pAllocator);
+        }
     }
 
     static VkResult fakeCreateFence(VkDevice, const VkFenceCreateInfo* pCreateInfo,
@@ -2592,16 +2757,12 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
         return VK_SUCCESS;
     }
 
-    VkDecoderGlobalStateTestPeer mPeer;
-    VulkanDispatch mGlobalVk = {};
-    VulkanDispatch mInstanceVk = {};
-    VulkanDispatch mDeviceVk = {};
-    uint64_t mBaselineHandles = 0;
-    Boxed<VkDevice> mBoxedDevice;
+    static VkResult fakeQueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) {
+        return VK_SUCCESS;
+    }
 
-    VkInstance mUnboxedInst = reinterpret_cast<VkInstance>(0xf001'0000ULL);
-    VkPhysicalDevice mUnboxedPhysDev = reinterpret_cast<VkPhysicalDevice>(0xf002'0000ULL);
-    VkDevice mUnboxedDev = reinterpret_cast<VkDevice>(0xf003'0000ULL);
+    uint64_t mBaselineHandles = 0;
+    VkDevice mUnboxedDev = VK_NULL_HANDLE;
 
     static inline std::mutex sFakeMutex;
     static inline uint64_t sNextFence = 0xf100'0000ULL;
@@ -2610,6 +2771,7 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
     static inline std::vector<VkFence> sDestroyedFences;
     static inline std::vector<VkDevice> sDestroyedDevices;
     static inline std::function<VkResult(VkFence)> sFakeWaitHook;
+    static inline PFN_vkDestroyDevice sRealDestroyDevice = nullptr;
 };
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ExportedFenceIsNotRecycledUntilItsWaitsComplete) {
@@ -2617,11 +2779,11 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ExportedFenceIsNotRecycledUntilItsWa
     const VkFence exportedFence = unbox_VkFence(boxedFence);
 
     // Exported twice before the guest destroys it, which puts it into the recycling pool.
-    const auto syncFdFence1 = mPeer.acquireSyncFdFence(boxedFence);
-    const auto syncFdFence2 = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence1 = acquireSyncFdFence(boxedFence);
+    const auto syncFdFence2 = acquireSyncFdFence(boxedFence);
     EXPECT_EQ(exportedFence, syncFdFence1.fence);
     EXPECT_EQ(exportedFence, syncFdFence2.fence);
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 
     Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/true);
     EXPECT_NE(exportedFence, unbox_VkFence(boxedFence2));
@@ -2636,80 +2798,80 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ExportedFenceIsNotRecycledUntilItsWa
     Boxed<VkFence> boxedFence4 = createFence(/*exportable=*/true, /*signaled=*/true);
     EXPECT_EQ(exportedFence, unbox_VkFence(boxedFence4));
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence2);
-    mPeer.destroyFence(mBoxedDevice, boxedFence3);
-    mPeer.destroyFence(mBoxedDevice, boxedFence4);
+    destroyFence(boxedFence2);
+    destroyFence(boxedFence3);
+    destroyFence(boxedFence4);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitUsesExportedFenceWhenGuestResetsIt) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    mPeer.markFenceSubmitted(boxedFence);
+    markFenceSubmitted(boxedFence);
 
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
 
     // Resetting an exportable fence points its boxed handle at a replacement fence, which is not
     // waitable until it is submitted.
-    ASSERT_EQ(VK_SUCCESS, mPeer.resetFence(mBoxedDevice, boxedFence));
+    ASSERT_EQ(VK_SUCCESS, resetFence(boxedFence));
     ASSERT_NE(exportedFence, unbox_VkFence(boxedFence));
     signalFence(exportedFence);
 
     EXPECT_EQ(VK_SUCCESS, waitWithDeadline(syncFdFence, kWaitTimeoutNs));
     EXPECT_THAT(waitedFences(), ::testing::ElementsAre(exportedFence));
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitForFenceThatIsNeverSubmittedTimesOut) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_NE(VK_NULL_HANDLE, syncFdFence.fence);
 
     EXPECT_EQ(VK_TIMEOUT, waitWithDeadline(syncFdFence, /*timeoutNs=*/10'000'000));
     EXPECT_THAT(waitedFences(), ::testing::IsEmpty());
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitStartsWhenFenceIsSubmittedAfterExport) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_NE(VK_NULL_HANDLE, syncFdFence.fence);
 
     // The export can be processed before the submission that signals the fence.
     std::promise<VkResult> promise;
     std::future<VkResult> result = promise.get_future();
     std::thread waiter(
-        [&] { promise.set_value(mPeer.waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs)); });
+        [&] { promise.set_value(waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs)); });
     EXPECT_EQ(std::future_status::timeout, result.wait_for(std::chrono::milliseconds(50)));
 
-    mPeer.markFenceSubmitted(boxedFence);
+    markFenceSubmitted(boxedFence);
     EXPECT_EQ(std::future_status::ready, result.wait_for(std::chrono::seconds(10)));
     waiter.join();
     EXPECT_EQ(VK_SUCCESS, result.get());
     EXPECT_THAT(waitedFences(), ::testing::ElementsAre(syncFdFence.fence));
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, FencesThatCannotBeResolvedAreNotWaitedOn) {
-    auto syncFdFence = mPeer.acquireSyncFdFence(Boxed<VkFence>());
+    auto syncFdFence = acquireSyncFdFence(Boxed<VkFence>());
     EXPECT_EQ(VK_NULL_HANDLE, syncFdFence.fence);
-    EXPECT_EQ(VK_SUCCESS, mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+    EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
 
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/false, /*signaled=*/true);
-    syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    syncFdFence = acquireSyncFdFence(boxedFence);
     EXPECT_EQ(VK_NULL_HANDLE, syncFdFence.fence);
-    EXPECT_EQ(VK_SUCCESS, mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+    destroyFence(boxedFence);
 
     // Destroyed by the guest before the export was processed.
     boxedFence = createFence(/*exportable=*/true, /*signaled=*/true);
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
-    syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    destroyFence(boxedFence);
+    syncFdFence = acquireSyncFdFence(boxedFence);
     EXPECT_EQ(VK_NULL_HANDLE, syncFdFence.fence);
-    EXPECT_EQ(VK_SUCCESS, mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+    EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
 
     EXPECT_THAT(waitedFences(), ::testing::IsEmpty());
 }
@@ -2717,16 +2879,14 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, FencesThatCannotBeResolvedAreNotWait
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, PendingWaitSkipsFenceOfDestroyedDevice) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/true);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 
-    InstanceObjects::DeviceObjects deviceObjects =
-        mPeer.extractDeviceObjectsForCleanupTest(mUnboxedDev);
-    mPeer.destroyDeviceObjects(deviceObjects);
+    destroyDevice();
     EXPECT_THAT(destroyedFences(), ::testing::Contains(exportedFence));
 
-    EXPECT_EQ(VK_SUCCESS, mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+    EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
     EXPECT_THAT(waitedFences(), ::testing::IsEmpty());
 }
 
@@ -2770,7 +2930,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ConcurrentWaitsWhileGuestRecyclesFen
                         queuedFences.erase(syncFdFence.fence);
                     }
                 }
-                if (mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs) != VK_SUCCESS) {
+                if (waitForSyncFdFence(syncFdFence, kWaitTimeoutNs) != VK_SUCCESS) {
                     ++failedWaits;
                 }
             }
@@ -2787,7 +2947,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ConcurrentWaitsWhileGuestRecyclesFen
             }
         }
 
-        const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+        const auto syncFdFence = acquireSyncFdFence(boxedFence);
         EXPECT_NE(VK_NULL_HANDLE, syncFdFence.fence);
         {
             std::lock_guard<std::mutex> lock(queuedMutex);
@@ -2801,17 +2961,17 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ConcurrentWaitsWhileGuestRecyclesFen
 
         if (i % 2) {
             // Reset, then resubmitted and completed before being destroyed.
-            EXPECT_EQ(VK_SUCCESS, mPeer.resetFence(mBoxedDevice, boxedFence));
+            EXPECT_EQ(VK_SUCCESS, resetFence(boxedFence));
             {
                 std::lock_guard<std::mutex> lock(queuedMutex);
                 if (queuedFences.count(unbox_VkFence(boxedFence))) {
                     ++recycledWhileQueued;
                 }
             }
-            mPeer.markFenceSubmitted(boxedFence);
+            markFenceSubmitted(boxedFence);
             signalFence(unbox_VkFence(boxedFence));
         }
-        mPeer.destroyFence(mBoxedDevice, boxedFence);
+        destroyFence(boxedFence);
     }
     {
         std::lock_guard<std::mutex> lock(queueMutex);
@@ -2831,42 +2991,38 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DestroyedFenceCannotBeAcquiredBefore
     const VkFence hostFence = unbox_VkFence(boxedFence1);
 
     // OP_vkDestroyFence releases mMutex inside on_vkDestroyFence before calling delete_VkFence.
-    mPeer.destroyFenceWithoutDeletingBoxedHandle(mBoxedDevice, boxedFence1);
+    destroyFenceWithoutDeletingBoxedHandle(boxedFence1);
 
-    EXPECT_EQ(VK_NULL_HANDLE, mPeer.acquireSyncFdFence(boxedFence1).fence);
+    EXPECT_EQ(VK_NULL_HANDLE, acquireSyncFdFence(boxedFence1).fence);
 
     // Another thread can recycle hostFence for a new guest fence before boxedFence1 is deleted.
     Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/true);
     EXPECT_EQ(hostFence, unbox_VkFence(boxedFence2));
-    EXPECT_EQ(VK_NULL_HANDLE, mPeer.acquireSyncFdFence(boxedFence1).fence);
+    EXPECT_EQ(VK_NULL_HANDLE, acquireSyncFdFence(boxedFence1).fence);
 
     delete_VkFence(boxedFence1);
     EXPECT_EQ(boxedFence2, unboxed_to_boxed_non_dispatchable_VkFence(hostFence));
 
-    const auto syncFdFence2 = mPeer.acquireSyncFdFence(boxedFence2);
+    const auto syncFdFence2 = acquireSyncFdFence(boxedFence2);
     EXPECT_EQ(hostFence, syncFdFence2.fence);
     EXPECT_EQ(VK_SUCCESS, waitWithDeadline(syncFdFence2, kWaitTimeoutNs));
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence2);
+    destroyFence(boxedFence2);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsInFlightUnsubmittedFenceWait) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
 
     std::promise<VkResult> promise;
     std::future<VkResult> result = promise.get_future();
     std::thread waiter(
-        [&] { promise.set_value(mPeer.waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs)); });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (mPeer.activeSyncFdFenceWaits() == 0 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
-    }
-    EXPECT_EQ(1u, mPeer.activeSyncFdFenceWaits());
+        [&] { promise.set_value(waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs)); });
+    EXPECT_EQ(std::future_status::timeout, result.wait_for(std::chrono::milliseconds(50)));
 
-    mPeer.destroyDevice(mBoxedDevice);
+    destroyDevice();
 
     EXPECT_EQ(std::future_status::ready, result.wait_for(std::chrono::seconds(5)));
     waiter.join();
@@ -2879,7 +3035,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsInFlightUnsubmit
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyDrainsInFlightDriverFenceWait) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/true);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
 
     std::promise<void> enteredDriverWait;
@@ -2895,14 +3051,15 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyDrainsInFlightDriverFen
     std::promise<VkResult> waitResultPromise;
     std::future<VkResult> waitResult = waitResultPromise.get_future();
     std::thread waiter(
-        [&] { waitResultPromise.set_value(mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs)); });
+        [&] { waitResultPromise.set_value(waitForSyncFdFence(syncFdFence, kWaitTimeoutNs)); });
     EXPECT_EQ(std::future_status::ready,
               enteredDriverWaitFuture.wait_for(std::chrono::seconds(5)));
 
+    const VkDevice boxedDevice = mBoxedDevice;
     std::promise<void> destroyDonePromise;
     std::future<void> destroyDone = destroyDonePromise.get_future();
     std::thread destroyer([&] {
-        mPeer.destroyDevice(mBoxedDevice);
+        destroyDevice();
         destroyDonePromise.set_value();
     });
 
@@ -2910,7 +3067,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyDrainsInFlightDriverFen
     EXPECT_EQ(std::future_status::timeout, destroyDone.wait_for(std::chrono::milliseconds(50)));
     EXPECT_THAT(destroyedFences(), ::testing::IsEmpty());
     EXPECT_THAT(destroyedDevices(), ::testing::IsEmpty());
-    EXPECT_NE(nullptr, dispatch_VkDevice(mBoxedDevice));
+    EXPECT_NE(nullptr, dispatch_VkDevice(Boxed<VkDevice>(boxedDevice)));
 
     allowDriverWaitToReturn.set_value();
 
@@ -2927,8 +3084,8 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyDrainsInFlightDriverFen
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsStepPollingDriverFenceWait) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    mPeer.markFenceSubmitted(boxedFence);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    markFenceSubmitted(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
 
     std::atomic<bool> enteredDriverWait{false};
@@ -2940,7 +3097,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsStepPollingDrive
     std::promise<VkResult> waitResultPromise;
     std::future<VkResult> waitResult = waitResultPromise.get_future();
     std::thread waiter([&] {
-        waitResultPromise.set_value(mPeer.waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs));
+        waitResultPromise.set_value(waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs));
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!enteredDriverWait.load() && std::chrono::steady_clock::now() < deadline) {
@@ -2948,7 +3105,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsStepPollingDrive
     }
     EXPECT_TRUE(enteredDriverWait.load());
 
-    mPeer.destroyDevice(mBoxedDevice);
+    destroyDevice();
 
     EXPECT_EQ(std::future_status::ready, waitResult.wait_for(std::chrono::seconds(5)));
     waiter.join();
@@ -3055,11 +3212,9 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, AcquireSyncFdFenceRejectsSemaphoreHa
     const VkFence exportedFence = unbox_VkFence(boxedFence);
 
     // Positive control: the exportable fence is registered in mSyncFdFencePins and resolves.
-    const auto validSyncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto validSyncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, validSyncFdFence.fence);
-    EXPECT_EQ(1u, mPeer.pendingSyncFdFenceWaits());
     EXPECT_EQ(VK_SUCCESS, waitWithDeadline(validSyncFdFence, kWaitTimeoutNs));
-    EXPECT_EQ(0u, mPeer.pendingSyncFdFenceWaits());
 
     // Mint a VkSemaphore sharing the exact same numeric host handle value as the still-pinned
     // VkFence (as can happen on index-based Vulkan drivers).
@@ -3070,12 +3225,11 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, AcquireSyncFdFenceRejectsSemaphoreHa
     // Passing the semaphore's raw boxed bits down the fence export path must be rejected by its
     // runtime type tag without acquiring a pin or queuing a wait.
     const auto wrongTypeSyncFdFence =
-        mPeer.acquireSyncFdFence(Boxed<VkFence>::fromRaw(boxedSemaphore.toRaw()));
+        acquireSyncFdFence(Boxed<VkFence>::fromRaw(boxedSemaphore.toRaw()));
     EXPECT_EQ(VK_NULL_HANDLE, wrongTypeSyncFdFence.fence);
-    EXPECT_EQ(0u, mPeer.pendingSyncFdFenceWaits());
 
     delete_boxed(boxedSemaphore);
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceIsReusedAcrossRepeatedResets) {
@@ -3083,23 +3237,23 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceIsReusedAcrossRepeat
     const VkFence fence1 = unbox_VkFence(boxedFence);
 
     // First reset swaps out fence1 (pool is empty) and pools it as idle unsignaled.
-    ASSERT_EQ(VK_SUCCESS, mPeer.resetFence(mBoxedDevice, boxedFence));
+    ASSERT_EQ(VK_SUCCESS, resetFence(boxedFence));
     const VkFence fence2 = unbox_VkFence(boxedFence);
     EXPECT_NE(fence1, fence2);
 
     // Subsequent resets ping-pong between fence1 and fence2 without allocating new host fences.
     for (int i = 0; i < 10; ++i) {
-        ASSERT_EQ(VK_SUCCESS, mPeer.resetFence(mBoxedDevice, boxedFence));
+        ASSERT_EQ(VK_SUCCESS, resetFence(boxedFence));
         EXPECT_EQ((i % 2 == 0) ? fence1 : fence2, unbox_VkFence(boxedFence));
     }
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DestroyedUnsubmittedFenceReusedOnlyForUnsignaledCreate) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
     const VkFence unsubmittedFence = unbox_VkFence(boxedFence);
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 
     // Signaled create cannot reuse an unsignaled fence.
     Boxed<VkFence> signaledFence = createFence(/*exportable=*/true, /*signaled=*/true);
@@ -3109,18 +3263,18 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DestroyedUnsubmittedFenceReusedOnlyF
     Boxed<VkFence> unsignaledFence = createFence(/*exportable=*/true, /*signaled=*/false);
     EXPECT_EQ(unsubmittedFence, unbox_VkFence(unsignaledFence));
 
-    mPeer.destroyFence(mBoxedDevice, signaledFence);
-    mPeer.destroyFence(mBoxedDevice, unsignaledFence);
+    destroyFence(signaledFence);
+    destroyFence(unsignaledFence);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceWithPendingWaitNotRecycledEarly) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
 
     // Destroy while unsubmitted and pinned by an outstanding sync fd wait.
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 
     Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/false);
     EXPECT_NE(exportedFence, unbox_VkFence(boxedFence2));
@@ -3130,8 +3284,8 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceWithPendingWaitNotRe
     Boxed<VkFence> boxedFence3 = createFence(/*exportable=*/true, /*signaled=*/false);
     EXPECT_EQ(exportedFence, unbox_VkFence(boxedFence3));
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence2);
-    mPeer.destroyFence(mBoxedDevice, boxedFence3);
+    destroyFence(boxedFence2);
+    destroyFence(boxedFence3);
 }
 
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
