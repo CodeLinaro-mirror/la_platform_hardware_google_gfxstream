@@ -1160,6 +1160,8 @@ class VkDecoderGlobalState {
     friend struct VkDecoderGlobalStateTestPeer;
     class Impl;
     std::unique_ptr<Impl> mImpl;
+    // Temporary friend for studio-only vk_decoder_global_state_internal_unittest.cpp.
+    friend struct VkDecoderGlobalStateInternalTestPeer;
 };
 
 }  // namespace vk
