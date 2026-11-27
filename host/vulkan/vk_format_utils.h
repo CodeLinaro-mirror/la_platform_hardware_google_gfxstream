@@ -545,6 +545,11 @@ struct TransferInfo {
 
 bool getFormatTransferInfo(VkFormat format, VkExtent3D extent, TransferInfo* outTransferInfo);
 
+struct BlitInfo {
+    std::vector<VkImageCopy> imageCopies;
+};
+std::optional<BlitInfo> getBlitInfo(VkFormat format, VkExtent3D extent);
+
 // The extent, in texels, and the size, in bytes, of a texel block.
 struct TexelBlockInfo {
     uint32_t width = 1;
