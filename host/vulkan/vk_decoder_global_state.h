@@ -1158,7 +1158,6 @@ class VkDecoderGlobalState {
 
    private:
     friend struct VkDecoderGlobalStateTestPeer;
-    VkDecoderGlobalState();
     class Impl;
     std::unique_ptr<Impl> mImpl;
 };

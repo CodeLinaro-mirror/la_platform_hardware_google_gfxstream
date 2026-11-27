@@ -14217,8 +14217,6 @@ class VkDecoderGlobalState::Impl {
     gfxstream::host::FeatureSet mTestFeatures;
 };
 
-VkDecoderGlobalState::VkDecoderGlobalState() : mImpl(new VkDecoderGlobalState::Impl()) {}
-
 VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
     : mImpl(new VkDecoderGlobalState::Impl(emulation)) {}
 
