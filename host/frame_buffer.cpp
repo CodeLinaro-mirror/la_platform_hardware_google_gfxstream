@@ -1724,6 +1724,9 @@ FrameBuffer::Impl::~Impl() {
 
 WorkerProcessingResult FrameBuffer::Impl::sendReadbackWorkerCmd(const Readback& readback) {
     if (readback.cmd == ReadbackCmd::Exit) {
+        if (m_readbackWorker) {
+            m_readbackWorker->deinit();
+        }
         return WorkerProcessingResult::Stop;
     }
     ensureReadbackWorker();
