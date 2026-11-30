@@ -135,7 +135,7 @@ void validateNewHandleInfoEntry(const std::unordered_map<T, K>& vkObjectMap, con
     }
 }
 
-bool isValidImageLayoutForSnapshot(uint32_t layout) {
+static bool isValidImageLayoutForSnapshot(uint32_t layout) {
     // TODO(b/535587757): some of these don't make sense in snapshot (e.g. undefined).
     // For the layouts that don't make sense, we should skip or transition before saving.
     switch (layout) {
@@ -175,8 +175,8 @@ bool isValidImageLayoutForSnapshot(uint32_t layout) {
     }
 }
 
-VK_EXT_SYNC_HANDLE dupExternalSync(VK_EXT_SYNC_HANDLE h) {
 #ifdef _WIN32
+static VK_EXT_SYNC_HANDLE dupExternalSync(VK_EXT_SYNC_HANDLE h) {
     auto myProcessHandle = GetCurrentProcess();
     VK_EXT_SYNC_HANDLE res;
     DuplicateHandle(myProcessHandle, h,     // source process and handle
@@ -184,10 +184,8 @@ VK_EXT_SYNC_HANDLE dupExternalSync(VK_EXT_SYNC_HANDLE h) {
                     0 /* desired access (ignored) */, true /* inherit */,
                     DUPLICATE_SAME_ACCESS /* same access option */);
     return res;
-#else
-    return dup(h);
-#endif
 }
+#endif
 
 // A list of device extensions that should not be passed to the host driver.
 // These will mainly include Vulkan features that we emulate ourselves.
@@ -13126,13 +13124,11 @@ class VkDecoderGlobalState::Impl {
             // Get the first queue / queueFamilyIndex
             // that does show up.
             for (const auto& it : deviceInfo->queues) {
-                auto index = it.first;
-                for (auto& deviceQueue : it.second) {
-                    *queue = deviceQueue;
-                    *queueFamilyIndex = index;
-                    *queueMutex = mQueueInfo.at(deviceQueue).queueMutex.get();
-                    return true;
-                }
+                if (it.second.empty()) continue;
+                *queue = it.second[0];
+                *queueFamilyIndex = it.first;
+                *queueMutex = mQueueInfo.at(*queue).queueMutex.get();
+                return true;
             }
             // Didn't find anything, fail.
             return false;
