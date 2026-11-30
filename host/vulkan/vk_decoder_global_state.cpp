@@ -14210,10 +14210,13 @@ class VkDecoderGlobalState::Impl {
     std::unordered_map<LinearImageCreateInfo, LinearImageProperties, LinearImageCreateInfo::Hash>
         mLinearImageProperties GUARDED_BY(mMutex);
 
+    // Temporary hook for studio-only vk_decoder_global_state_internal_unittest.cpp.
+    struct InternalTestTag {};
+    explicit Impl(InternalTestTag) : m_vk(vkDispatch()), m_vkEmulation(nullptr) {}
+    friend struct VkDecoderGlobalStateInternalTestPeer;
+
     gfxstream::host::FeatureSet mTestFeatures;
 };
-
-VkDecoderGlobalState::VkDecoderGlobalState() : mImpl(new VkDecoderGlobalState::Impl()) {}
 
 VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
     : mImpl(new VkDecoderGlobalState::Impl(emulation)) {}
