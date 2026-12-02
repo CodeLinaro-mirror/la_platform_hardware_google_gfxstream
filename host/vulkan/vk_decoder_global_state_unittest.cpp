@@ -96,9 +96,9 @@ struct VkDecoderGlobalStateTestPeer {
 
     // Boxes one object of each device-owned type and registers it in the Impl
     // info maps, as if the guest had created it on `unboxedDevice`.
-    CommandBufferCleanupProbe registerDeviceObjectsForCleanupTest(VulkanDispatch* globalVk,
-                                                                  VulkanDispatch* deviceVk,
-                                                                  VkDevice unboxedDevice) {
+    CommandBufferCleanupProbe registerDeviceObjectsForCleanupTest(
+        VulkanDispatch* globalVk, VulkanDispatch* deviceVk, VkDevice unboxedDevice,
+        VkPhysicalDevice unboxedPhysicalDevice = VK_NULL_HANDLE) {
         impl.m_vk = globalVk;
 
         Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, deviceVk);
@@ -149,6 +149,7 @@ struct VkDecoderGlobalStateTestPeer {
         {
             std::lock_guard<std::mutex> lock(impl.mMutex);
             DeviceInfo& devInfo = impl.mDeviceInfo[unboxedDevice];
+            devInfo.physicalDevice = unboxedPhysicalDevice;
             devInfo.boxed = boxedDevice;
             devInfo.decompPipelines =
                 std::make_unique<GpuDecompressionPipelineManager>(deviceVk, unboxedDevice);
@@ -974,57 +975,90 @@ TEST(VkDecoderGlobalStateProcessCleanupLeakTest, DestroyCommandPoolDeletesBoxedC
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
 }
 
+struct CleanupTestDispatchState {
+    VkResult waitIdleResult = VK_SUCCESS;
+    int destroyCalls = 0;
+    int nextOrder = 1;
+    int freeMemoryOrder = 0;
+    int destroyDeviceOrder = 0;
+    int destroyInstanceOrder = 0;
+};
+
+CleanupTestDispatchState* gCleanupDispatchState = nullptr;
+
+std::pair<VulkanDispatch, VulkanDispatch> makeCleanupTestDispatches(
+    CleanupTestDispatchState* state) {
+    gCleanupDispatchState = state;
+    VulkanDispatch globalVk = {};
+    globalVk.vkDestroyInstance = [](VkInstance, const VkAllocationCallbacks*) {
+        gCleanupDispatchState->destroyInstanceOrder = gCleanupDispatchState->nextOrder++;
+    };
+    globalVk.vkDestroyDevice = [](VkDevice, const VkAllocationCallbacks*) {
+        gCleanupDispatchState->destroyDeviceOrder = gCleanupDispatchState->nextOrder++;
+        ++gCleanupDispatchState->destroyCalls;
+    };
+
+    VulkanDispatch deviceVk = {};
+    deviceVk.vkDeviceWaitIdle = [](VkDevice) -> VkResult {
+        return gCleanupDispatchState->waitIdleResult;
+    };
+    deviceVk.vkDestroyBuffer = [](VkDevice, VkBuffer, const VkAllocationCallbacks*) {
+        ++gCleanupDispatchState->destroyCalls;
+    };
+    deviceVk.vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+        gCleanupDispatchState->freeMemoryOrder = gCleanupDispatchState->nextOrder++;
+        ++gCleanupDispatchState->destroyCalls;
+    };
+    deviceVk.vkFreeCommandBuffers = [](VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer*) {
+        ++gCleanupDispatchState->destroyCalls;
+    };
+    deviceVk.vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {
+        ++gCleanupDispatchState->destroyCalls;
+    };
+    deviceVk.vkDestroyDescriptorPool =
+        [](VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {
+            ++gCleanupDispatchState->destroyCalls;
+        };
+    deviceVk.vkDestroyDescriptorSetLayout =
+        [](VkDevice, VkDescriptorSetLayout layout, const VkAllocationCallbacks*) {
+            if (layout != VK_NULL_HANDLE) ++gCleanupDispatchState->destroyCalls;
+        };
+    deviceVk.vkDestroyDescriptorUpdateTemplate =
+        [](VkDevice, VkDescriptorUpdateTemplate, const VkAllocationCallbacks*) {
+            ++gCleanupDispatchState->destroyCalls;
+        };
+    deviceVk.vkDestroySamplerYcbcrConversion =
+        [](VkDevice, VkSamplerYcbcrConversion, const VkAllocationCallbacks*) {
+            ++gCleanupDispatchState->destroyCalls;
+        };
+    deviceVk.vkDestroyShaderModule = [](VkDevice, VkShaderModule, const VkAllocationCallbacks*) {
+        ++gCleanupDispatchState->destroyCalls;
+    };
+    deviceVk.vkDestroyPipeline = [](VkDevice, VkPipeline, const VkAllocationCallbacks*) {
+        ++gCleanupDispatchState->destroyCalls;
+    };
+    deviceVk.vkDestroyPipelineCache = [](VkDevice, VkPipelineCache, const VkAllocationCallbacks*) {
+        ++gCleanupDispatchState->destroyCalls;
+    };
+    deviceVk.vkDestroyPipelineLayout =
+        [](VkDevice, VkPipelineLayout layout, const VkAllocationCallbacks*) {
+            if (layout != VK_NULL_HANDLE) ++gCleanupDispatchState->destroyCalls;
+        };
+    deviceVk.vkDestroyFramebuffer = [](VkDevice, VkFramebuffer, const VkAllocationCallbacks*) {
+        ++gCleanupDispatchState->destroyCalls;
+    };
+    deviceVk.vkDestroyRenderPass = [](VkDevice, VkRenderPass, const VkAllocationCallbacks*) {
+        ++gCleanupDispatchState->destroyCalls;
+    };
+    return {globalVk, deviceVk};
+}
+
 TEST(VkDecoderGlobalStateProcessCleanupLeakTest, DeviceCleanupDeletesAllExtractedBoxedHandles) {
     VkDecoderGlobalStateTestPeer peer;
     const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
 
-    static int sDestroyCalls = 0;
-    sDestroyCalls = 0;
-    VulkanDispatch globalVk = {};
-    globalVk.vkDestroyDevice = [](VkDevice, const VkAllocationCallbacks*) { ++sDestroyCalls; };
-    VulkanDispatch deviceVk = {};
-    deviceVk.vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
-    deviceVk.vkDestroyBuffer = [](VkDevice, VkBuffer, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkFreeCommandBuffers = [](VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyDescriptorPool =
-        [](VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) { ++sDestroyCalls; };
-    deviceVk.vkDestroyDescriptorSetLayout =
-        [](VkDevice, VkDescriptorSetLayout layout, const VkAllocationCallbacks*) {
-            if (layout != VK_NULL_HANDLE) ++sDestroyCalls;
-        };
-    deviceVk.vkDestroyDescriptorUpdateTemplate =
-        [](VkDevice, VkDescriptorUpdateTemplate, const VkAllocationCallbacks*) { ++sDestroyCalls; };
-    deviceVk.vkDestroySamplerYcbcrConversion =
-        [](VkDevice, VkSamplerYcbcrConversion, const VkAllocationCallbacks*) { ++sDestroyCalls; };
-    deviceVk.vkDestroyShaderModule = [](VkDevice, VkShaderModule, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyPipeline = [](VkDevice, VkPipeline, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyPipelineCache = [](VkDevice, VkPipelineCache, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyPipelineLayout =
-        [](VkDevice, VkPipelineLayout layout, const VkAllocationCallbacks*) {
-            if (layout != VK_NULL_HANDLE) ++sDestroyCalls;
-        };
-    deviceVk.vkDestroyFramebuffer = [](VkDevice, VkFramebuffer, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyRenderPass = [](VkDevice, VkRenderPass, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
+    CleanupTestDispatchState dispatchState;
+    auto [globalVk, deviceVk] = makeCleanupTestDispatches(&dispatchState);
 
     VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xc001'0000ULL);
     CommandBufferCleanupProbe probe =
@@ -1037,10 +1071,71 @@ TEST(VkDecoderGlobalStateProcessCleanupLeakTest, DeviceCleanupDeletesAllExtracte
 
     peer.destroyDeviceObjects(deviceObjects);
 
-    EXPECT_EQ(14, sDestroyCalls);
+    EXPECT_EQ(14, dispatchState.destroyCalls);
     EXPECT_EQ(nullptr, sBoxedHandleManager.get(probe.boxedCmdBuf));
     ASSERT_NE(nullptr, probe.cmdBufOrder);
     EXPECT_EQ(1, probe.cmdBufOrder.use_count());
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST(VkDecoderGlobalStateProcessCleanupLeakTest, InstanceCleanupDestroysLostDeviceBeforeInstance) {
+    VkDecoderGlobalStateTestPeer peer;
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+
+    CleanupTestDispatchState dispatchState;
+    dispatchState.waitIdleResult = VK_ERROR_DEVICE_LOST;
+    auto [globalVk, deviceVk] = makeCleanupTestDispatches(&dispatchState);
+
+    VkInstance unboxedInstance = reinterpret_cast<VkInstance>(0xc001'1000ULL);
+    VkPhysicalDevice unboxedPhysDev = reinterpret_cast<VkPhysicalDevice>(0xc001'1001ULL);
+    Boxed<VkPhysicalDevice> boxedPhysDev = new_boxed_VkPhysicalDevice(unboxedPhysDev, &globalVk);
+    peer.registerInstanceWithPhysicalDevicesForCleanupTest(&globalVk, unboxedInstance,
+                                                           {unboxedPhysDev}, {boxedPhysDev});
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xc001'1002ULL);
+    CommandBufferCleanupProbe probe = peer.registerDeviceObjectsForCleanupTest(
+        &globalVk, &deviceVk, unboxedDevice, unboxedPhysDev);
+
+    InstanceObjects instanceObjects = peer.extractInstanceObjectsForCleanupTest(unboxedInstance);
+    ASSERT_EQ(1u, instanceObjects.devices.size());
+
+    peer.destroyInstanceObjects(instanceObjects);
+
+    EXPECT_EQ(14, dispatchState.destroyCalls);
+    EXPECT_GT(dispatchState.freeMemoryOrder, 0);
+    EXPECT_GT(dispatchState.destroyDeviceOrder, dispatchState.freeMemoryOrder);
+    EXPECT_GT(dispatchState.destroyInstanceOrder, dispatchState.destroyDeviceOrder);
+    EXPECT_EQ(nullptr, sBoxedHandleManager.get(probe.boxedCmdBuf));
+    ASSERT_NE(nullptr, probe.cmdBufOrder);
+    EXPECT_EQ(1, probe.cmdBufOrder.use_count());
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST(VkDecoderGlobalStateProcessCleanupLeakTest,
+     DeviceCleanupSkipsDestructionOnNonDeviceLostWaitIdleError) {
+    VkDecoderGlobalStateTestPeer peer;
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+
+    CleanupTestDispatchState dispatchState;
+    dispatchState.waitIdleResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    auto [globalVk, deviceVk] = makeCleanupTestDispatches(&dispatchState);
+
+    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xc001'2000ULL);
+    CommandBufferCleanupProbe probe =
+        peer.registerDeviceObjectsForCleanupTest(&globalVk, &deviceVk, unboxedDevice);
+
+    InstanceObjects::DeviceObjects deviceObjects =
+        peer.extractDeviceObjectsForCleanupTest(unboxedDevice);
+
+    peer.destroyDeviceObjects(deviceObjects);
+
+    EXPECT_EQ(0, dispatchState.destroyCalls);
+    EXPECT_NE(nullptr, sBoxedHandleManager.get(probe.boxedCmdBuf));
+
+    // Clean up extracted handles so sBoxedHandleManager returns to baseline.
+    dispatchState.waitIdleResult = VK_SUCCESS;
+    peer.destroyDeviceObjects(deviceObjects);
+    EXPECT_EQ(14, dispatchState.destroyCalls);
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
 }
 
