@@ -46,8 +46,9 @@ namespace vk {
 AndroidNativeBufferInfo::QsriWaitFencePool::QsriWaitFencePool(VulkanDispatch* vk, VkDevice device)
     : mVk(vk), mDevice(device) {}
 
-VkFence AndroidNativeBufferInfo::QsriWaitFencePool::getFenceFromPool() {
+VkResult AndroidNativeBufferInfo::QsriWaitFencePool::getFenceFromPool(VkFence* outFence) {
     VK_ANB_DEBUG("enter");
+    *outFence = VK_NULL_HANDLE;
     std::lock_guard<std::mutex> lock(mMutex);
     VkFence fence = VK_NULL_HANDLE;
     if (mAvailableFences.empty()) {
@@ -56,20 +57,28 @@ VkFence AndroidNativeBufferInfo::QsriWaitFencePool::getFenceFromPool() {
             0,
             0,
         };
-        mVk->vkCreateFence(mDevice, &fenceCreateInfo, nullptr, &fence);
+        VkResult res = mVk->vkCreateFence(mDevice, &fenceCreateInfo, nullptr, &fence);
+        if (res != VK_SUCCESS) {
+            return res;
+        }
         VK_ANB_DEBUG("no fences in pool, created %p", fence);
     } else {
         fence = mAvailableFences.back();
         mAvailableFences.pop_back();
         VkResult res = mVk->vkResetFences(mDevice, 1, &fence);
         if (res != VK_SUCCESS) {
+            mAvailableFences.push_back(fence);
+            if (res == VK_ERROR_DEVICE_LOST) {
+                return res;
+            }
             GFXSTREAM_FATAL("Failed to reset QSRI VkFence: %s", string_VkResult(res));
         }
         VK_ANB_DEBUG("existing fence in pool: %p. also reset the fence", fence);
     }
     mUsedFences.emplace(fence);
+    *outFence = fence;
     VK_ANB_DEBUG("exit");
-    return fence;
+    return VK_SUCCESS;
 }
 
 AndroidNativeBufferInfo::QsriWaitFencePool::~QsriWaitFencePool() {
@@ -629,7 +638,11 @@ VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, Vul
             semaphore == VK_NULL_HANDLE ? nullptr : &semaphore,
         };
         std::lock_guard<std::mutex> qlock(*defaultQueueMutex);
-        VK_CHECK(vk->vkQueueSubmit(defaultQueue, 1, &submitInfo, fence));
+        VkResult submitRes = vk->vkQueueSubmit(defaultQueue, 1, &submitInfo, fence);
+        if (submitRes == VK_ERROR_DEVICE_LOST) {
+            return submitRes;
+        }
+        VK_CHECK(submitRes);
         return VK_SUCCESS;
     }
 
@@ -704,7 +717,11 @@ VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, Vul
 
         std::lock_guard<std::mutex> queueLock(*queueState.queueMutex);
         // TODO(kaiyili): initiate ownership transfer from DisplayVk here
-        VK_CHECK(vk->vkQueueSubmit(queueState.queue, 1, &submitInfo, fence));
+        VkResult submitRes = vk->vkQueueSubmit(queueState.queue, 1, &submitInfo, fence);
+        if (submitRes == VK_ERROR_DEVICE_LOST) {
+            return submitRes;
+        }
+        VK_CHECK(submitRes);
     } else {
         const VkSubmitInfo submitInfo = {
             VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -718,7 +735,11 @@ VkResult AndroidNativeBufferInfo::on_vkAcquireImageANDROID(VkEmulation* emu, Vul
             semaphore == VK_NULL_HANDLE ? nullptr : &semaphore,
         };
         std::lock_guard<std::mutex> queueLock(*queueState.queueMutex);
-        VK_CHECK(vk->vkQueueSubmit(queueState.queue, 1, &submitInfo, fence));
+        VkResult submitRes = vk->vkQueueSubmit(queueState.queue, 1, &submitInfo, fence);
+        if (submitRes == VK_ERROR_DEVICE_LOST) {
+            return submitRes;
+        }
+        VK_CHECK(submitRes);
     }
 
     return VK_SUCCESS;
@@ -729,7 +750,7 @@ static constexpr uint64_t kTimeoutNs = 3ULL * 1000000000ULL;
 VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
     VkEmulation* emu, VulkanDispatch* vk, uint32_t queueFamilyIndex, VkQueue queue,
     std::mutex* queueMutex, uint32_t waitSemaphoreCount, const VkSemaphore* pWaitSemaphores,
-    int* pNativeFenceFd) {
+    int* pNativeFenceFd, std::function<void()> onDeviceLost) {
     const uint64_t traceId = gfxstream::host::GetUniqueTracingId();
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "vkQSRI syncImageToColorBuffer()",
                           GFXSTREAM_TRACE_FLOW(traceId));
@@ -884,10 +905,26 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
     };
 
     // TODO(kaiyili): initiate ownership transfer to DisplayVk here.
-    VkFence qsriFence = mQsriWaitFencePool->getFenceFromPool();
-    std::lock_guard<std::mutex> qLock(*queueMutex);
-    VK_CHECK(vk->vkQueueSubmit(queueState.queue, 1, &submitInfo, qsriFence));
-    auto waitForQsriFenceTask = [this, vk, device = mDevice, qsriFence, traceId] {
+    VkFence qsriFence = VK_NULL_HANDLE;
+    VkResult fenceRes = mQsriWaitFencePool->getFenceFromPool(&qsriFence);
+    if (fenceRes != VK_SUCCESS) {
+        emu->getGlobalState()->unlockGlobalState();
+        signalQsriTimeline();
+        return fenceRes;
+    }
+    VkResult submitRes = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> qLock(*queueMutex);
+        submitRes = vk->vkQueueSubmit(queueState.queue, 1, &submitInfo, qsriFence);
+    }
+    if (submitRes == VK_ERROR_DEVICE_LOST) {
+        mQsriWaitFencePool->returnFence(qsriFence);
+        emu->getGlobalState()->unlockGlobalState();
+        signalQsriTimeline();
+        return submitRes;
+    }
+    VK_CHECK(submitRes);
+    auto waitForQsriFenceTask = [this, vk, device = mDevice, qsriFence, traceId]() -> VkResult {
         (void)traceId;
         GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "Wait for QSRI fence",
                               GFXSTREAM_TRACE_FLOW(traceId));
@@ -901,12 +938,16 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
             case VK_TIMEOUT:
                 VK_ANB_ERR("Timeout when waiting for the Qsri fence.");
                 break;
+            case VK_ERROR_DEVICE_LOST:
+                GFXSTREAM_ERROR("Failed to wait for QSRI fence: VK_ERROR_DEVICE_LOST\n");
+                break;
             default:
                 GFXSTREAM_ERROR("Failed to wait for QSRI fence: %s\n", string_VkResult(res));
                 VK_CHECK(res);
         }
         VK_ANB_DEBUG_OBJ(this, "wait callback: wait for fence %p...(done)", qsriFence);
         mQsriWaitFencePool->returnFence(qsriFence);
+        return res;
     };
     emu->getGlobalState()->unlockGlobalState();
 
@@ -915,8 +956,11 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
         // Queue wait to sync thread with completion callback
         // Pass anbInfo by value to get a ref
         auto waitable = emu->getGlobalState()->scheduleAsyncWork(
-            [waitForQsriFenceTask = std::move(waitForQsriFenceTask), this]() mutable {
-                waitForQsriFenceTask();
+            [waitForQsriFenceTask = std::move(waitForQsriFenceTask),
+             onDeviceLost = std::move(onDeviceLost), this]() mutable {
+                if (waitForQsriFenceTask() == VK_ERROR_DEVICE_LOST && onDeviceLost) {
+                    onDeviceLost();
+                }
                 mQsriTimeline->signalNextPresentAndPoll();
             },
             "wait for the guest Qsri VkFence signaled");
@@ -924,7 +968,11 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
         queueState.latestUse = std::move(waitable);
     } else {
         VK_ANB_DEBUG_OBJ(this, "not using native image, so wait right away");
-        waitForQsriFenceTask();
+        VkResult waitRes = waitForQsriFenceTask();
+        if (waitRes == VK_ERROR_DEVICE_LOST) {
+            signalQsriTimeline();
+            return VK_ERROR_DEVICE_LOST;
+        }
 
         const VkMappedMemoryRange toInvalidate = {
             VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, 0, mStagingBufferMemory, 0, VK_WHOLE_SIZE,

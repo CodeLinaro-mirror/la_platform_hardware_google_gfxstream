@@ -22,6 +22,7 @@
 
 #include <stdlib.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -79,15 +80,18 @@ class ExternalFencePool {
         }
     }
 
-    VkFence pop(const VkFenceCreateInfo* pCreateInfo) {
+    VkResult pop(const VkFenceCreateInfo* pCreateInfo, VkFence* outFence) {
+        *outFence = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         {
             gfxstream::base::AutoLock lock(mLock);
-            auto it = std::find_if(mPool.begin(), mPool.end(), [this](const VkFence& fence) {
-                VkResult status = m_vk->vkGetFenceStatus(mDevice, fence);
+            VkResult error = VK_SUCCESS;
+            auto it = std::find_if(mPool.begin(), mPool.end(), [this, &error](const VkFence& f) {
+                VkResult status = m_vk->vkGetFenceStatus(mDevice, f);
                 if (status != VK_SUCCESS) {
                     if (status != VK_NOT_READY) {
-                        VK_CHECK(status);
+                        error = status;
+                        return true;
                     }
 
                     // Status is valid, but fence is not yet signaled
@@ -95,8 +99,11 @@ class ExternalFencePool {
                 }
                 return true;
             });
+            if (error != VK_SUCCESS) {
+                return error;
+            }
             if (it == mPool.end()) {
-                return VK_NULL_HANDLE;
+                return VK_SUCCESS;
             }
 
             fence = *it;
@@ -104,10 +111,15 @@ class ExternalFencePool {
         }
 
         if (!(pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT)) {
-            VK_CHECK(m_vk->vkResetFences(mDevice, 1, &fence));
+            VkResult res = m_vk->vkResetFences(mDevice, 1, &fence);
+            if (res != VK_SUCCESS) {
+                add(fence);
+                return res;
+            }
         }
 
-        return fence;
+        *outFence = fence;
+        return VK_SUCCESS;
     }
 
     bool remove(VkFence fence) {
@@ -235,6 +247,7 @@ struct AsyncDeviceWaitState {
     std::condition_variable cv;
     uint32_t activeOps = 0;
     bool closing = false;
+    std::atomic<bool> deviceLost{false};
 };
 
 struct DeviceInfo {

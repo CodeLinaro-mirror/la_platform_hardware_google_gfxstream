@@ -61,7 +61,9 @@ TEST_F(ExternalFencePoolTest, poolNoDeviceFences) {
         .pNext = 0,
         .flags = 0,
     };
-    ASSERT_EQ(VK_NULL_HANDLE, mPool.pop(&createInfo));
+    VkFence reusedFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mPool.pop(&createInfo, &reusedFence));
+    ASSERT_EQ(VK_NULL_HANDLE, reusedFence);
 }
 
 TEST_F(ExternalFencePoolTest, poolReuseSignalledFence) {
@@ -78,7 +80,8 @@ TEST_F(ExternalFencePoolTest, poolReuseSignalledFence) {
         .flags = 0,
     };
     mPool.add(fence);
-    VkFence reusedFence = mPool.pop(&createInfo);
+    VkFence reusedFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mPool.pop(&createInfo, &reusedFence));
 
     ASSERT_EQ(fence, reusedFence);
 }
@@ -97,7 +100,8 @@ TEST_F(ExternalFencePoolTest, poolReuseSignalledFenceAsSignaled) {
         .flags = VK_FENCE_CREATE_SIGNALED_BIT,
     };
     mPool.add(fence);
-    VkFence reusedFence = mPool.pop(&createInfo);
+    VkFence reusedFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mPool.pop(&createInfo, &reusedFence));
 
     ASSERT_EQ(fence, reusedFence);
 }
@@ -117,7 +121,51 @@ TEST_F(ExternalFencePoolTest, poolUnsignalledFence) {
     };
     mPool.add(fence);
 
-    ASSERT_EQ(VK_NULL_HANDLE, mPool.pop(&createInfo));
+    VkFence reusedFence = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mPool.pop(&createInfo, &reusedFence));
+    ASSERT_EQ(VK_NULL_HANDLE, reusedFence);
+}
+
+TEST_F(ExternalFencePoolTest, poolPropagatesDeviceLostOnGetFenceStatus) {
+    {
+        InSequence s;
+        EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, _)).WillOnce(Return(VK_ERROR_DEVICE_LOST));
+        EXPECT_CALL(mMockDispatch, vkResetFences(_, _, _)).Times(0);
+    }
+
+    VkFence fence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkFenceCreateInfo createInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = 0,
+    };
+    mPool.add(fence);
+
+    VkFence reusedFence = reinterpret_cast<VkFence>(0xdead'beef);
+    ASSERT_EQ(VK_ERROR_DEVICE_LOST, mPool.pop(&createInfo, &reusedFence));
+    ASSERT_EQ(VK_NULL_HANDLE, reusedFence);
+    ASSERT_THAT(mPool.popAll(), UnorderedElementsAre(fence));
+}
+
+TEST_F(ExternalFencePoolTest, poolPropagatesDeviceLostOnResetFencesAndKeepsFence) {
+    {
+        InSequence s;
+        EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, _)).WillOnce(Return(VK_SUCCESS));
+        EXPECT_CALL(mMockDispatch, vkResetFences(_, _, _)).WillOnce(Return(VK_ERROR_DEVICE_LOST));
+    }
+
+    VkFence fence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkFenceCreateInfo createInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = 0,
+    };
+    mPool.add(fence);
+
+    VkFence reusedFence = reinterpret_cast<VkFence>(0xdead'beef);
+    ASSERT_EQ(VK_ERROR_DEVICE_LOST, mPool.pop(&createInfo, &reusedFence));
+    ASSERT_EQ(VK_NULL_HANDLE, reusedFence);
+    ASSERT_THAT(mPool.popAll(), UnorderedElementsAre(fence));
 }
 
 TEST_F(ExternalFencePoolTest, poolPopAll) {
