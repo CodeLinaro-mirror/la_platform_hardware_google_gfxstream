@@ -14947,6 +14947,8 @@ class VkDecoderGlobalState::Impl {
 VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
     : mImpl(new VkDecoderGlobalState::Impl(emulation)) {}
 
+VkDecoderGlobalState::VkDecoderGlobalState(std::unique_ptr<Impl> impl) : mImpl(std::move(impl)) {}
+
 VkDecoderGlobalState::~VkDecoderGlobalState() = default;
 
 static VkDecoderGlobalState* sGlobalDecoderState = nullptr;
