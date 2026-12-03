@@ -90,9 +90,11 @@ class ExternalFencePool {
     }
 
     // Returns a reusable fence from the pool matching `pCreateInfo`, skipping fences for which
-    // `canReuse` returns false.
+    // `canReuse` returns false. If `onBeforeReuse` is provided, it is invoked after removing the
+    // fence from the pool and before resetting it.
     VkFence pop(const VkFenceCreateInfo* pCreateInfo,
-                const std::function<bool(VkFence)>& canReuse = nullptr) {
+                const std::function<bool(VkFence)>& canReuse = nullptr,
+                const std::function<void(VkFence)>& onBeforeReuse = nullptr) {
         VkFence fence = VK_NULL_HANDLE;
         bool needsReset = false;
         const bool wantSignaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
@@ -132,6 +134,10 @@ class ExternalFencePool {
 
             fence = it->fence;
             mPool.erase(it);
+        }
+
+        if (onBeforeReuse) {
+            onBeforeReuse(fence);
         }
 
         if (needsReset) {
