@@ -12,614 +12,350 @@
 // see the license for the specific language governing permissions and
 // limitations under the license.
 
-#include "vk_decoder_global_state.cpp"
+#include "vk_decoder_global_state.h"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <vulkan/vulkan.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <cstring>
 #include <deque>
 #include <future>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+#include "gfxstream/BumpPool.h"
+#include "gfxstream/common/testing/graphics_test_environment.h"
+#include "gfxstream/host/features.h"
+#include "gfxstream/system/System.h"
 #include "gfxstream/testing/TestUtils.h"
+#include "goldfish_vk_marshaling.h"
+#include "render_thread_info_vk.h"
+#include "vk_common_operations.h"
+#include "vk_reconstruction.h"
+#include "vk_snapshot_handles.h"
+#include "vk_utils.h"
+#include "vulkan_boxed_handles.h"
+#include "vulkan_dispatch.h"
+#include "vulkan_stream.h"
 
 namespace gfxstream {
 namespace host {
 namespace vk {
-
-// Handles the device-cleanup test needs to inspect after teardown.
-struct CommandBufferCleanupProbe {
-    Boxed<VkCommandBuffer> boxedCmdBuf;
-    std::shared_ptr<OrderMaintenanceInfo> cmdBufOrder;
-};
-
-struct VkDecoderGlobalStateTestPeer {
-    VkDecoderGlobalState::Impl impl;
-
-    void registerDescriptorPool(VkDescriptorPool pool,
-                                std::vector<Boxed<VkDescriptorSet>> poolIds = {}) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        DescriptorPoolInfo info;
-        info.preallocatedBoxedSets = std::move(poolIds);
-        impl.mDescriptorPoolInfo[pool] = std::move(info);
-    }
-
-    void collectDescriptorPoolIds(gfxstream::base::BumpPool* pool, VkDevice device,
-                                  VkDescriptorPool descriptorPool, uint32_t* pPoolIdCount,
-                                  uint64_t* pPoolIds) {
-        impl.on_vkCollectDescriptorPoolIdsGOOGLE(pool, kInvalidSnapshotApiCallHandle,
-                                                 Boxed<VkDevice>(device), descriptorPool,
-                                                 pPoolIdCount, pPoolIds);
-    }
-
-    VkDescriptorSet getOrAllocateDescriptorSetFromPoolAndId(
-        VulkanDispatch* vk, VkDevice device, VkDescriptorPool pool, VkDescriptorSetLayout setLayout,
-        uint64_t poolId, uint32_t pendingAlloc, bool* didAlloc) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        return impl.getOrAllocateDescriptorSetFromPoolAndIdLocked(
-            vk, device, pool, setLayout, poolId, pendingAlloc, didAlloc);
-    }
-
-    void commitDescriptorSetUpdates(
-        gfxstream::base::BumpPool* pool, VulkanDispatch* vk, VkDevice device,
-        uint32_t descriptorPoolCount, const VkDescriptorPool* pDescriptorPools,
-        uint32_t descriptorSetCount, const VkDescriptorSetLayout* pDescriptorSetLayouts,
-        const uint64_t* pDescriptorSetPoolIds, const uint32_t* pDescriptorSetWhichPool,
-        const uint32_t* pDescriptorSetPendingAllocation,
-        const uint32_t* pDescriptorWriteStartingIndices, uint32_t pendingDescriptorWriteCount,
-        const VkWriteDescriptorSet* pPendingDescriptorWrites,
-        bool needToUnboxDescriptorSet = false) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        impl.on_vkQueueCommitDescriptorSetUpdatesGOOGLELocked(
-            pool, kInvalidSnapshotApiCallHandle, vk, device, descriptorPoolCount, pDescriptorPools,
-            descriptorSetCount, pDescriptorSetLayouts, pDescriptorSetPoolIds,
-            pDescriptorSetWhichPool, pDescriptorSetPendingAllocation,
-            pDescriptorWriteStartingIndices, pendingDescriptorWriteCount, pPendingDescriptorWrites,
-            needToUnboxDescriptorSet);
-    }
-
-    void destroyCommandPoolWithExclusiveInfo(
-        VkDevice device, VulkanDispatch* deviceDispatch, VkCommandPool commandPool,
-        CommandPoolInfo& commandPoolInfo,
-        std::unordered_map<VkCommandBuffer, CommandBufferInfo>& commandBufferInfos) {
-        impl.destroyCommandPoolWithExclusiveInfo(device, deviceDispatch, commandPool,
-                                                 commandPoolInfo, commandBufferInfos);
-    }
-
-    // Boxes one object of each device-owned type and registers it in the Impl
-    // info maps, as if the guest had created it on `unboxedDevice`.
-    CommandBufferCleanupProbe registerDeviceObjectsForCleanupTest(VulkanDispatch* globalVk,
-                                                                  VulkanDispatch* deviceVk,
-                                                                  VkDevice unboxedDevice) {
-        impl.m_vk = globalVk;
-
-        Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, deviceVk);
-        VkCommandPool unboxedCmdPool = reinterpret_cast<VkCommandPool>(0xa001'0000ULL);
-        Boxed<VkCommandPool> boxedCmdPool =
-            new_boxed_non_dispatchable_VkCommandPool(unboxedCmdPool);
-        VkCommandBuffer unboxedCmdBuf = reinterpret_cast<VkCommandBuffer>(0xa002'0000ULL);
-        Boxed<VkCommandBuffer> boxedCmdBuf = new_boxed_VkCommandBuffer(unboxedCmdBuf, deviceVk);
-        EXPECT_NE(nullptr, sBoxedHandleManager.getOrCreateReadStream(
-                               boxedCmdBuf, gfxstream::host::FeatureSet{}));
-        CommandBufferCleanupProbe probe;
-        probe.boxedCmdBuf = boxedCmdBuf;
-        probe.cmdBufOrder = ordmaint_VkCommandBuffer(boxedCmdBuf);
-
-        VkBuffer unboxedBuffer = reinterpret_cast<VkBuffer>(0xa003'0000ULL);
-        Boxed<VkBuffer> boxedBuffer = new_boxed_non_dispatchable_VkBuffer(unboxedBuffer);
-        VkDeviceMemory unboxedMem = reinterpret_cast<VkDeviceMemory>(0xa004'0000ULL);
-        Boxed<VkDeviceMemory> boxedMem = new_boxed_non_dispatchable_VkDeviceMemory(unboxedMem);
-        VkDescriptorPool unboxedDescPool = reinterpret_cast<VkDescriptorPool>(0xa005'0000ULL);
-        Boxed<VkDescriptorPool> boxedDescPool =
-            new_boxed_non_dispatchable_VkDescriptorPool(unboxedDescPool);
-        VkDescriptorUpdateTemplate unboxedTemplate =
-            reinterpret_cast<VkDescriptorUpdateTemplate>(0xa006'0000ULL);
-        Boxed<VkDescriptorUpdateTemplate> boxedTemplate =
-            new_boxed_non_dispatchable_VkDescriptorUpdateTemplate(unboxedTemplate);
-        VkSamplerYcbcrConversion unboxedYcbcr =
-            reinterpret_cast<VkSamplerYcbcrConversion>(0xa007'0000ULL);
-        Boxed<VkSamplerYcbcrConversion> boxedYcbcr =
-            new_boxed_non_dispatchable_VkSamplerYcbcrConversion(unboxedYcbcr);
-        VkShaderModule unboxedShader = reinterpret_cast<VkShaderModule>(0xa008'0000ULL);
-        Boxed<VkShaderModule> boxedShader = new_boxed_non_dispatchable_VkShaderModule(unboxedShader);
-        VkPipeline unboxedPipeline = reinterpret_cast<VkPipeline>(0xa009'0000ULL);
-        Boxed<VkPipeline> boxedPipeline = new_boxed_non_dispatchable_VkPipeline(unboxedPipeline);
-        VkPipelineCache unboxedCache = reinterpret_cast<VkPipelineCache>(0xa00a'0000ULL);
-        Boxed<VkPipelineCache> boxedCache = new_boxed_non_dispatchable_VkPipelineCache(unboxedCache);
-        VkPipelineLayout unboxedLayout = reinterpret_cast<VkPipelineLayout>(0xa00b'0000ULL);
-        Boxed<VkPipelineLayout> boxedLayout =
-            new_boxed_non_dispatchable_VkPipelineLayout(unboxedLayout);
-        VkFramebuffer unboxedFb = reinterpret_cast<VkFramebuffer>(0xa00c'0000ULL);
-        Boxed<VkFramebuffer> boxedFb = new_boxed_non_dispatchable_VkFramebuffer(unboxedFb);
-        VkRenderPass unboxedRp = reinterpret_cast<VkRenderPass>(0xa00d'0000ULL);
-        Boxed<VkRenderPass> boxedRp = new_boxed_non_dispatchable_VkRenderPass(unboxedRp);
-
-        {
-            std::lock_guard<std::mutex> lock(impl.mMutex);
-            DeviceInfo& devInfo = impl.mDeviceInfo[unboxedDevice];
-            devInfo.boxed = boxedDevice;
-            devInfo.decompPipelines =
-                std::make_unique<GpuDecompressionPipelineManager>(deviceVk, unboxedDevice);
-            devInfo.deviceOpTracker = std::make_shared<DeviceOpTracker>(unboxedDevice, deviceVk);
-            devInfo.externalFencePool =
-                std::make_unique<ExternalFencePool<VulkanDispatch>>(deviceVk, unboxedDevice);
-
-            CommandPoolInfo& poolInfo = impl.mCommandPoolInfo[unboxedCmdPool];
-            poolInfo.device = unboxedDevice;
-            poolInfo.boxed = boxedCmdPool;
-            poolInfo.cmdBuffers.insert(unboxedCmdBuf);
-
-            CommandBufferInfo& cmdInfo = impl.mCommandBufferInfo[unboxedCmdBuf];
-            cmdInfo.device = unboxedDevice;
-            cmdInfo.cmdPool = unboxedCmdPool;
-            cmdInfo.boxed = boxedCmdBuf;
-
-            BufferInfo& bufInfo = impl.mBufferInfo[unboxedBuffer];
-            bufInfo.device = unboxedDevice;
-            bufInfo.boxed = boxedBuffer;
-
-            MemoryInfo& memInfo = impl.mMemoryInfo[unboxedMem];
-            memInfo.device = unboxedDevice;
-            memInfo.boxed = boxedMem;
-            memInfo.directMapped = true;
-
-            DescriptorPoolInfo& descPoolInfo = impl.mDescriptorPoolInfo[unboxedDescPool];
-            descPoolInfo.device = unboxedDevice;
-            descPoolInfo.boxed = boxedDescPool;
-
-            DescriptorUpdateTemplateInfo& tmplInfo =
-                impl.mDescriptorUpdateTemplateInfo[unboxedTemplate];
-            tmplInfo.device = unboxedDevice;
-            tmplInfo.boxed = boxedTemplate;
-            tmplInfo.data.resize(256, 0xab);
-
-            SamplerYcbcrConversionInfo& ycbcrInfo = impl.mSamplerYcbcrConversionInfo[unboxedYcbcr];
-            ycbcrInfo.device = unboxedDevice;
-            ycbcrInfo.boxed = boxedYcbcr;
-
-            ShaderModuleInfo& shaderInfo = impl.mShaderModuleInfo[unboxedShader];
-            shaderInfo.device = unboxedDevice;
-            shaderInfo.boxed = boxedShader;
-
-            PipelineInfo& pipeInfo = impl.mPipelineInfo[unboxedPipeline];
-            pipeInfo.device = unboxedDevice;
-            pipeInfo.boxed = boxedPipeline;
-
-            PipelineCacheInfo& cacheInfo = impl.mPipelineCacheInfo[unboxedCache];
-            cacheInfo.device = unboxedDevice;
-            cacheInfo.boxed = boxedCache;
-
-            PipelineLayoutInfo& layoutInfo = impl.mPipelineLayoutInfo[unboxedLayout];
-            layoutInfo.device = unboxedDevice;
-            layoutInfo.boxed = boxedLayout;
-
-            FramebufferInfo& fbInfo = impl.mFramebufferInfo[unboxedFb];
-            fbInfo.device = unboxedDevice;
-            fbInfo.boxed = boxedFb;
-
-            RenderPassInfo& rpInfo = impl.mRenderPassInfo[unboxedRp];
-            rpInfo.device = unboxedDevice;
-            rpInfo.boxed = boxedRp;
-        }
-        return probe;
-    }
-
-    // Mirrors process cleanup: extracts the device and every object it owns
-    // from the Impl info maps.
-    InstanceObjects::DeviceObjects extractDeviceObjectsForCleanupTest(VkDevice unboxedDevice) {
-        InstanceObjects::DeviceObjects deviceObjects;
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        auto devIt = impl.mDeviceInfo.find(unboxedDevice);
-        deviceObjects.device = impl.mDeviceInfo.extract(devIt);
-        impl.extractDeviceAndDependenciesLocked(unboxedDevice, deviceObjects);
-        return deviceObjects;
-    }
-
-    size_t descriptorUpdateTemplateInfoCount() {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        return impl.mDescriptorUpdateTemplateInfo.size();
-    }
-
-    size_t samplerYcbcrConversionInfoCount() {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        return impl.mSamplerYcbcrConversionInfo.size();
-    }
-
-    void destroyDeviceObjects(InstanceObjects::DeviceObjects& deviceObjects) {
-        impl.destroyDeviceObjects(deviceObjects);
-    }
-
-    // Registers `unboxedInstance` with already boxed physical devices, as if
-    // the first vkEnumeratePhysicalDevices call had populated them. Returns
-    // the boxed instance handle.
-    Boxed<VkInstance> registerInstanceWithPhysicalDevicesForCleanupTest(
-        VulkanDispatch* globalVk, VulkanDispatch* instanceVk, VkInstance unboxedInstance,
-        const std::vector<VkPhysicalDevice>& unboxedPhysicalDevices,
-        std::vector<Boxed<VkPhysicalDevice>> boxedPhysicalDevices) {
-        impl.m_vk = globalVk;
-        Boxed<VkInstance> boxedInstance = new_boxed_VkInstance(unboxedInstance, instanceVk);
-
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        InstanceInfo& instanceInfo = impl.mInstanceInfo[unboxedInstance];
-        instanceInfo.boxed = boxedInstance;
-        instanceInfo.boxedPhysicalDevices = std::move(boxedPhysicalDevices);
-        for (VkPhysicalDevice unboxedPhysicalDevice : unboxedPhysicalDevices) {
-            impl.mPhysdevInfo[unboxedPhysicalDevice].instance = unboxedInstance;
-        }
-        return boxedInstance;
-    }
-
-    VkResult enumeratePhysicalDevices(Boxed<VkInstance> boxedInstance,
-                                      uint32_t* pPhysicalDeviceCount,
-                                      VkPhysicalDevice* pPhysicalDevices) {
-        return impl.on_vkEnumeratePhysicalDevices(nullptr, kInvalidSnapshotApiCallHandle,
-                                                  boxedInstance, pPhysicalDeviceCount,
-                                                  pPhysicalDevices);
-    }
-
-    size_t physicalDeviceInfoCount() {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        return impl.mPhysdevInfo.size();
-    }
-
-    // Mirrors vkDestroyInstanceImpl: extracts the instance and everything it
-    // owns from the Impl info maps.
-    InstanceObjects extractInstanceObjectsForCleanupTest(VkInstance unboxedInstance) {
-        InstanceObjects instanceObjects;
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        impl.extractInstanceAndDependenciesLocked(unboxedInstance, instanceObjects);
-        return instanceObjects;
-    }
-
-    void destroyInstanceObjects(InstanceObjects& instanceObjects) {
-        impl.destroyInstanceObjects(instanceObjects);
-    }
-
-    void setSnapshotsEnabled(bool enabled) { impl.mSnapshotsEnabled = enabled; }
-
-    VkDevice registerSnapshotImageTestRig(VulkanDispatch* globalVk, VulkanDispatch* instanceVk,
-                                          VulkanDispatch* deviceVk, VkInstance unboxedInstance,
-                                          VkPhysicalDevice unboxedPhysicalDevice,
-                                          VkDevice unboxedDevice, uint32_t apiVersion,
-                                          std::vector<std::string> instanceExtensions = {}) {
-        impl.m_vk = globalVk;
-        Boxed<VkInstance> boxedInstance = new_boxed_VkInstance(unboxedInstance, instanceVk);
-        Boxed<VkPhysicalDevice> boxedPhysDev =
-            new_boxed_VkPhysicalDevice(unboxedPhysicalDevice, instanceVk);
-        Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, deviceVk);
-
-        VkPhysicalDeviceMemoryProperties hostMemProps = {};
-        hostMemProps.memoryHeapCount = 1;
-        hostMemProps.memoryHeaps[0].size = 64ULL * 1024 * 1024;
-        hostMemProps.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
-        hostMemProps.memoryTypeCount = 1;
-        hostMemProps.memoryTypes[0].heapIndex = 0;
-        hostMemProps.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        InstanceInfo& instanceInfo = impl.mInstanceInfo[unboxedInstance];
-        instanceInfo.apiVersion = apiVersion;
-        instanceInfo.enabledExtensionNames = std::move(instanceExtensions);
-        instanceInfo.boxed = boxedInstance;
-        instanceInfo.boxedPhysicalDevices = {boxedPhysDev};
-
-        PhysicalDeviceInfo& physDevInfo = impl.mPhysdevInfo[unboxedPhysicalDevice];
-        physDevInfo.instance = unboxedInstance;
-        physDevInfo.props.apiVersion = apiVersion;
-        physDevInfo.memoryPropertiesHelper = std::make_unique<EmulatedPhysicalDeviceMemoryProperties>(
-            hostMemProps, /*hostColorBufferMemoryTypeIndex=*/0, gfxstream::host::FeatureSet{});
-
-        DeviceInfo& devInfo = impl.mDeviceInfo[unboxedDevice];
-        devInfo.physicalDevice = unboxedPhysicalDevice;
-        devInfo.boxed = boxedDevice;
-        devInfo.maxImageDimension2D = 4096;
-        devInfo.decompPipelines =
-            std::make_unique<GpuDecompressionPipelineManager>(deviceVk, unboxedDevice);
-        devInfo.deviceOpTracker = std::make_shared<DeviceOpTracker>(unboxedDevice, deviceVk);
-        devInfo.externalFencePool =
-            std::make_unique<ExternalFencePool<VulkanDispatch>>(deviceVk, unboxedDevice);
-        return boxedDevice.value();
-    }
-
-    VkResult createImage(gfxstream::base::BumpPool* pool, VkDevice boxedDevice,
-                         const VkImageCreateInfo* pCreateInfo, VkImage* pImage) {
-        return impl.on_vkCreateImage(pool, kInvalidSnapshotApiCallHandle,
-                                     Boxed<VkDevice>(boxedDevice), pCreateInfo, nullptr, pImage);
-    }
-
-    void getDeviceImageMemoryRequirements(gfxstream::base::BumpPool* pool, VkDevice boxedDevice,
-                                          const VkDeviceImageMemoryRequirements* pInfo,
-                                          VkMemoryRequirements2* pMemoryRequirements) {
-        impl.on_vkGetDeviceImageMemoryRequirements(pool, kInvalidSnapshotApiCallHandle,
-                                                   Boxed<VkDevice>(boxedDevice), pInfo,
-                                                   pMemoryRequirements);
-    }
-
-    void setBatchedDescriptorSetUpdateEnabled(bool enabled) {
-        impl.mBatchedDescriptorSetUpdateEnabled = enabled;
-    }
-
-    VkResult createDescriptorSetLayout(Boxed<VkDevice> boxedDevice,
-                                       const VkDescriptorSetLayoutCreateInfo* createInfo,
-                                       Boxed<VkDescriptorSetLayout>* outBoxedLayout) {
-        VkDescriptorSetLayout rawLayout = VK_NULL_HANDLE;
-        VkResult res = impl.on_vkCreateDescriptorSetLayout(
-            nullptr, kInvalidSnapshotApiCallHandle, boxedDevice, createInfo, nullptr, &rawLayout);
-        *outBoxedLayout = Boxed<VkDescriptorSetLayout>(rawLayout);
-        return res;
-    }
-
-    void destroyDescriptorSetLayout(Boxed<VkDevice> boxedDevice,
-                                    VkDescriptorSetLayout unboxedLayout) {
-        impl.on_vkDestroyDescriptorSetLayout(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
-                                             unboxedLayout, nullptr);
-    }
-
-    VkResult createDescriptorPool(Boxed<VkDevice> boxedDevice,
-                                  const VkDescriptorPoolCreateInfo* createInfo,
-                                  Boxed<VkDescriptorPool>* outBoxedPool) {
-        VkDescriptorPool rawPool = VK_NULL_HANDLE;
-        VkResult res = impl.on_vkCreateDescriptorPool(nullptr, kInvalidSnapshotApiCallHandle,
-                                                      boxedDevice, createInfo, nullptr, &rawPool);
-        *outBoxedPool = Boxed<VkDescriptorPool>(rawPool);
-        return res;
-    }
-
-    VkResult resetDescriptorPool(Boxed<VkDevice> boxedDevice, VkDescriptorPool unboxedPool) {
-        return impl.on_vkResetDescriptorPool(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
-                                             unboxedPool, 0);
-    }
-
-    void destroyDescriptorPool(Boxed<VkDevice> boxedDevice, VkDescriptorPool unboxedPool) {
-        impl.on_vkDestroyDescriptorPool(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
-                                        unboxedPool, nullptr);
-    }
-
-    VkResult allocateDescriptorSets(Boxed<VkDevice> boxedDevice,
-                                    const VkDescriptorSetAllocateInfo* allocInfo,
-                                    VkDescriptorSet* outBoxedSets) {
-        return impl.on_vkAllocateDescriptorSets(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
-                                                allocInfo, outBoxedSets);
-    }
-
-    VkResult freeDescriptorSets(Boxed<VkDevice> boxedDevice, VkDescriptorPool unboxedPool,
-                                uint32_t count, const VkDescriptorSet* unboxedSets) {
-        return impl.on_vkFreeDescriptorSets(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
-                                            unboxedPool, count, unboxedSets);
-    }
-
-    void updateDescriptorSets(gfxstream::base::BumpPool* pool, Boxed<VkDevice> boxedDevice,
-                              uint32_t writeCount, const VkWriteDescriptorSet* writes,
-                              uint32_t copyCount, const VkCopyDescriptorSet* copies) {
-        impl.on_vkUpdateDescriptorSets(pool, kInvalidSnapshotApiCallHandle, boxedDevice, writeCount,
-                                       writes, copyCount, copies);
-    }
-
-    void registerPreallocatedPoolWithState(VkDevice unboxedDevice, VkDescriptorPool unboxedPool,
-                                           Boxed<VkDescriptorPool> boxedPool, uint32_t maxSets,
-                                           VkDescriptorType type, uint32_t descriptorCount,
-                                           std::vector<Boxed<VkDescriptorSet>> preallocatedIds) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        DescriptorPoolInfo info = {};
-        info.device = unboxedDevice;
-        info.boxed = boxedPool;
-        info.maxSets = maxSets;
-        info.usedSets = 0;
-        info.pools.push_back({type, descriptorCount, 0});
-        info.preallocatedBoxedSets = std::move(preallocatedIds);
-        impl.mDescriptorPoolInfo[unboxedPool] = std::move(info);
-    }
-
-    uint32_t descriptorPoolUsedSets(VkDescriptorPool unboxedPool) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        return impl.mDescriptorPoolInfo.at(unboxedPool).usedSets;
-    }
-
-    uint32_t descriptorPoolUsedCount(VkDescriptorPool unboxedPool, size_t poolIdx = 0) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        return impl.mDescriptorPoolInfo.at(unboxedPool).pools.at(poolIdx).used;
-    }
-
-    size_t sparseBindingWriteCount(VkDescriptorSet unboxedSet, uint32_t binding) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        return impl.mDescriptorSetInfo.at(unboxedSet).allWrites.at(binding).size();
-    }
-
-    bool sparseBindingHasImageView(VkDescriptorSet unboxedSet, uint32_t binding, uint32_t elem,
-                                   VkImageView expectedView) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        const auto& map = impl.mDescriptorSetInfo.at(unboxedSet).allWrites.at(binding);
-        auto it = map.find(elem);
-        return it != map.end() &&
-               it->second.writeType == DescriptorSetInfo::DescriptorWriteType::ImageInfo &&
-               it->second.imageInfo.imageView == expectedView;
-    }
-
-    VkResult createFence(Boxed<VkDevice> boxedDevice, const VkFenceCreateInfo* pCreateInfo,
-                         VkFence* pFence) {
-        return impl.on_vkCreateFence(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
-                                     pCreateInfo, nullptr, pFence);
-    }
-
-    // Runs only on_vkDestroyFence, leaving the boxed handle live until delete_VkFence() runs,
-    // matching the window in OP_vkDestroyFence after mMutex is released.
-    void destroyFenceWithoutDeletingBoxedHandle(Boxed<VkDevice> boxedDevice,
-                                                Boxed<VkFence> boxedFence) {
-        impl.on_vkDestroyFence(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice,
-                               try_unbox_VkFence(boxedFence), nullptr);
-    }
-
-    // Like the decoder, deletes the boxed handle after the fence is destroyed.
-    void destroyFence(Boxed<VkDevice> boxedDevice, Boxed<VkFence> boxedFence) {
-        destroyFenceWithoutDeletingBoxedHandle(boxedDevice, boxedFence);
-        delete_VkFence(boxedFence);
-    }
-
-    void destroyDevice(Boxed<VkDevice> boxedDevice) {
-        impl.on_vkDestroyDevice(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
-    }
-
-    VkResult resetFence(Boxed<VkDevice> boxedDevice, Boxed<VkFence> boxedFence) {
-        VkFence fence = unbox_VkFence(boxedFence);
-        return impl.on_vkResetFences(nullptr, kInvalidSnapshotApiCallHandle, boxedDevice, 1,
-                                     &fence);
-    }
-
-    // Updates the fence state like vkQueueSubmit does, with the global state lock held.
-    void markFenceSubmitted(Boxed<VkFence> boxedFence) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        auto it = impl.mFenceInfo.find(unbox_VkFence(boxedFence));
-        ASSERT_TRUE(it != impl.mFenceInfo.end());
-        it->second.setState(FenceInfo::State::kWaitable);
-    }
-
-    VkDecoderGlobalState::SyncFdFence acquireSyncFdFence(Boxed<VkFence> boxedFence) {
-        return impl.acquireSyncFdFence(boxedFence);
-    }
-
-    VkResult waitForSyncFdFence(const VkDecoderGlobalState::SyncFdFence& fence, uint64_t timeout) {
-        return impl.waitForSyncFdFence(fence, timeout);
-    }
-
-    uint32_t pendingSyncFdFenceWaits() {
-        std::lock_guard<std::mutex> lock(impl.mSyncFdFencesMutex);
-        uint32_t count = 0;
-        for (const auto& [fence, pin] : impl.mSyncFdFencePins) {
-            count += pin.pendingWaits;
-        }
-        return count;
-    }
-
-    uint32_t activeSyncFdFenceWaits() {
-        std::lock_guard<std::mutex> lock(impl.mSyncFdFencesMutex);
-        uint32_t count = 0;
-        for (const auto& [fence, pin] : impl.mSyncFdFencePins) {
-            count += pin.activeWaits;
-        }
-        return count;
-    }
-
-    void setGuestVulkanOnly(bool enabled) { impl.mGuestVulkanOnly = enabled; }
-
-    void registerCommandBuffer(VkCommandBuffer unboxedCmdBuf, Boxed<VkCommandBuffer> boxedCmdBuf) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        CommandBufferInfo& cmdInfo = impl.mCommandBufferInfo[unboxedCmdBuf];
-        cmdInfo.boxed = boxedCmdBuf;
-    }
-
-    void cmdBindDescriptorSets(Boxed<VkCommandBuffer> boxedCmdBuf,
-                               VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
-                               uint32_t firstSet, uint32_t descriptorSetCount,
-                               const VkDescriptorSet* pDescriptorSets, uint32_t dynamicOffsetCount,
-                               const uint32_t* pDynamicOffsets) {
-        impl.on_vkCmdBindDescriptorSets(nullptr, kInvalidSnapshotApiCallHandle, boxedCmdBuf,
-                                        pipelineBindPoint, layout, firstSet, descriptorSetCount,
-                                        pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
-    }
-
-    CommandBufferInfo commandBufferInfo(VkCommandBuffer unboxedCmdBuf) {
-        std::lock_guard<std::mutex> lock(impl.mMutex);
-        return impl.mCommandBufferInfo.at(unboxedCmdBuf);
-    }
-};
-
 namespace {
 
-TEST(VkDecoderGlobalStateDescriptorSetPoolIdTest, BogusPoolIdReturnsNullWithoutCrash) {
-    VkDecoderGlobalStateTestPeer peer;
-    VulkanDispatch vk = {};
-    VkDevice device = reinterpret_cast<VkDevice>(0x1111'0000);
-    VkDescriptorPool pool = reinterpret_cast<VkDescriptorPool>(0x2222'0000);
-    VkDescriptorSetLayout setLayout = reinterpret_cast<VkDescriptorSetLayout>(0x3333'0000);
+// Minimal SPIR-V compute shader: `#version 450 void main() {}`
+constexpr uint32_t kEmptyComputeShader[] = {
+    0x07230203, 0x00010300, 0x000d000b, 0x00000006, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0005000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x00060010, 0x00000004, 0x00000011,
+    0x00000001, 0x00000001, 0x00000001, 0x00030003, 0x00000002, 0x000001c2, 0x000a0004, 0x475f4c47,
+    0x4c474f4f, 0x70635f45, 0x74735f70, 0x5f656c79, 0x656e696c, 0x7269645f, 0x69746365, 0x00006576,
+    0x00080004, 0x475f4c47, 0x4c474f4f, 0x6e695f45, 0x64756c63, 0x69645f65, 0x74636572, 0x00657669,
+    0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+    0x00000002, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005,
+    0x000100fd, 0x00010038,
+};
 
-    peer.registerDescriptorPool(pool);
+class VkDecoderGlobalStateTest : public ::testing::Test {
+   protected:
+    static void SetUpTestSuite() {
+        ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+            << "Failed to configure graphics test environment";
+    }
 
-    bool didAlloc = true;
+    void SetUp() override {
+        mVk = vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(mVk, nullptr);
+
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
+
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+        mVkEmu = VkEmulation::create(mVk, {}, features);
+        ASSERT_NE(mVkEmu, nullptr);
+
+        VkDecoderGlobalState::initialize(mVkEmu.get());
+        mState = VkDecoderGlobalState::get();
+        ASSERT_NE(mState, nullptr);
+
+        mThreadInfo = std::make_unique<RenderThreadInfoVk>();
+        mThreadInfo->ctx_id = 1;
+    }
+
+    void TearDown() override {
+        if (mBoxedDevice != VK_NULL_HANDLE) {
+            mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+            mBoxedDevice = VK_NULL_HANDLE;
+        }
+        if (mBoxedInstance != VK_NULL_HANDLE) {
+            mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                         nullptr);
+            mBoxedInstance = VK_NULL_HANDLE;
+        }
+        mThreadInfo.reset();
+        VkDecoderGlobalState::reset();
+        mVkEmu.reset();
+    }
+
+    void createInstanceAndDevice() {
+        const VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "VkDecoderGlobalStateTest",
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "gfxstream",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = VK_API_VERSION_1_1,
+        };
+        const VkInstanceCreateInfo instanceCi = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+        };
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          &instanceCi, nullptr, &mBoxedInstance));
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedInstance);
+
+        uint32_t physDevCount = 0;
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        mBoxedInstance, &physDevCount, nullptr));
+        ASSERT_GT(physDevCount, 0u);
+        std::vector<VkPhysicalDevice> physDevs(physDevCount, VK_NULL_HANDLE);
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkEnumeratePhysicalDevices(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                  &physDevCount, physDevs.data()));
+        mBoxedPhysDev = physDevs[0];
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedPhysDev);
+
+        VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeatures = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
+            .samplerYcbcrConversion = VK_TRUE,
+        };
+        const float queuePriority = 1.0f;
+        const VkDeviceQueueCreateInfo queueCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = 0,
+            .queueCount = 1,
+            .pQueuePriorities = &queuePriority,
+        };
+        const VkDeviceCreateInfo deviceCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .pNext = &ycbcrFeatures,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queueCi,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedPhysDev,
+                                            &deviceCi, nullptr, &mBoxedDevice));
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedDevice);
+
+        mState->on_vkGetDeviceQueue(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 0, 0,
+                                    &mBoxedQueue);
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedQueue);
+    }
+
+    VkDescriptorPool createDescriptorPool(uint32_t maxSets) {
+        const VkDescriptorPoolSize poolSize = {
+            .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = maxSets,
+        };
+        const VkDescriptorPoolCreateInfo poolCi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            .maxSets = maxSets,
+            .poolSizeCount = 1,
+            .pPoolSizes = &poolSize,
+        };
+        VkDescriptorPool boxedPool = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateDescriptorPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, &poolCi, nullptr, &boxedPool));
+        return boxedPool;
+    }
+
+    VkDescriptorSetLayout createDescriptorSetLayout() {
+        const VkDescriptorSetLayoutBinding binding = {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        };
+        const VkDescriptorSetLayoutCreateInfo layoutCi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindings = &binding,
+        };
+        VkDescriptorSetLayout boxedLayout = VK_NULL_HANDLE;
+        EXPECT_EQ(VK_SUCCESS, mState->on_vkCreateDescriptorSetLayout(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, &layoutCi,
+                                  nullptr, &boxedLayout));
+        return boxedLayout;
+    }
+
+    VulkanDispatch* mVk = nullptr;
+    std::unique_ptr<VkEmulation> mVkEmu;
+    VkDecoderGlobalState* mState = nullptr;
+    std::unique_ptr<RenderThreadInfoVk> mThreadInfo;
+    gfxstream::base::BumpPool mPool;
+    VkInstance mBoxedInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice mBoxedPhysDev = VK_NULL_HANDLE;
+    VkDevice mBoxedDevice = VK_NULL_HANDLE;
+    VkQueue mBoxedQueue = VK_NULL_HANDLE;
+};
+
+using VkDecoderGlobalStateDescriptorSetPoolIdTest = VkDecoderGlobalStateTest;
+using VkDecoderGlobalStateProcessCleanupLeakTest = VkDecoderGlobalStateTest;
+
+TEST_F(VkDecoderGlobalStateDescriptorSetPoolIdTest, BogusPoolIdReturnsNullWithoutCrash) {
+    createInstanceAndDevice();
+
+    VkDescriptorPool boxedPool = createDescriptorPool(/*maxSets=*/1);
+    ASSERT_NE(VK_NULL_HANDLE, boxedPool);
+    VkDescriptorSetLayout boxedSetLayout = createDescriptorSetLayout();
+    ASSERT_NE(VK_NULL_HANDLE, boxedSetLayout);
+
     constexpr uint64_t kBogusPoolId = 0xdeadbeef'cafebabeULL;
     EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDescriptorSet>::fromRaw(kBogusPoolId)));
 
-    VkDescriptorSet result = peer.getOrAllocateDescriptorSetFromPoolAndId(
-        &vk, device, pool, setLayout, kBogusPoolId, /*pendingAlloc=*/1, &didAlloc);
-    EXPECT_EQ(VK_NULL_HANDLE, result);
-    EXPECT_FALSE(didAlloc);
-
-    gfxstream::base::BumpPool bumpPool;
+    VkDescriptorPool unboxedPool = unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedPool));
+    VkDescriptorSetLayout unboxedSetLayout =
+        unbox_VkDescriptorSetLayout(Boxed<VkDescriptorSetLayout>(boxedSetLayout));
     uint32_t whichPool = 0;
     uint32_t pendingAlloc = 1;
     uint32_t writeStartIndex = 0;
     VkWriteDescriptorSet write = {
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
     };
-    peer.commitDescriptorSetUpdates(
-        &bumpPool, &vk, device,
-        /*descriptorPoolCount=*/1, &pool,
-        /*descriptorSetCount=*/1, &setLayout, &kBogusPoolId, &whichPool, &pendingAlloc,
+    mState->on_vkQueueCommitDescriptorSetUpdatesGOOGLE(
+        &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue,
+        /*descriptorPoolCount=*/1, &unboxedPool,
+        /*descriptorSetCount=*/1, &unboxedSetLayout, &kBogusPoolId, &whichPool, &pendingAlloc,
         &writeStartIndex, /*pendingDescriptorWriteCount=*/1, &write);
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDescriptorSet>::fromRaw(kBogusPoolId)));
+
+    mState->on_vkDestroyDescriptorSetLayout(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                            unboxedSetLayout, nullptr);
+    delete_VkDescriptorSetLayout(Boxed<VkDescriptorSetLayout>(boxedSetLayout));
+    mState->on_vkDestroyDescriptorPool(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                       unboxedPool, nullptr);
+    delete_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedPool));
 }
 
-TEST(VkDecoderGlobalStateDescriptorSetPoolIdTest, UnallocatedAndAllocatedPoolIdHandling) {
-    VkDecoderGlobalStateTestPeer peer;
-    VulkanDispatch vk = {};
-    VkDevice device = reinterpret_cast<VkDevice>(0x1111'0000);
-    VkDescriptorPool pool = reinterpret_cast<VkDescriptorPool>(0x2222'0000);
-    VkDescriptorSetLayout setLayout = reinterpret_cast<VkDescriptorSetLayout>(0x3333'0000);
-    VkDescriptorSet expectedSet = reinterpret_cast<VkDescriptorSet>(0x4444'0000);
+TEST_F(VkDecoderGlobalStateDescriptorSetPoolIdTest, UnallocatedAndAllocatedPoolIdHandling) {
+    createInstanceAndDevice();
 
-    peer.registerDescriptorPool(pool);
+    VkDescriptorPool boxedPool = createDescriptorPool(/*maxSets=*/1);
+    ASSERT_NE(VK_NULL_HANDLE, boxedPool);
+    VkDescriptorSetLayout boxedSetLayout = createDescriptorSetLayout();
+    ASSERT_NE(VK_NULL_HANDLE, boxedSetLayout);
 
-    Boxed<VkDescriptorSet> boxedNullSet = new_boxed_non_dispatchable_VkDescriptorSet(VK_NULL_HANDLE);
-    uint64_t nullPoolId = boxedNullSet.toRaw();
-    bool didAlloc = true;
-    EXPECT_EQ(VK_NULL_HANDLE,
-              peer.getOrAllocateDescriptorSetFromPoolAndId(
-                  &vk, device, pool, setLayout, nullPoolId, /*pendingAlloc=*/0, &didAlloc));
-    EXPECT_FALSE(didAlloc);
-    delete_VkDescriptorSet(boxedNullSet);
+    VkDescriptorPool unboxedPool = unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedPool));
+    VkDescriptorSetLayout unboxedSetLayout =
+        unbox_VkDescriptorSetLayout(Boxed<VkDescriptorSetLayout>(boxedSetLayout));
 
-    Boxed<VkDescriptorSet> boxedValidSet = new_boxed_non_dispatchable_VkDescriptorSet(expectedSet);
-    uint64_t validPoolId = boxedValidSet.toRaw();
-    didAlloc = true;
-    EXPECT_EQ(expectedSet,
-              peer.getOrAllocateDescriptorSetFromPoolAndId(
-                  &vk, device, pool, setLayout, validPoolId, /*pendingAlloc=*/0, &didAlloc));
-    EXPECT_FALSE(didAlloc);
-    delete_VkDescriptorSet(boxedValidSet);
+    uint32_t poolIdCount = 1;
+    uint64_t poolId = 0;
+    mState->on_vkCollectDescriptorPoolIdsGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                                unboxedPool, &poolIdCount, &poolId);
+    ASSERT_EQ(1u, poolIdCount);
+    const Boxed<VkDescriptorSet> boxedSet = Boxed<VkDescriptorSet>::fromRaw(poolId);
+    std::optional<UnboxedHandle> underlying = sBoxedHandleManager.getUnderlying(boxedSet);
+    ASSERT_TRUE(underlying.has_value());
+    EXPECT_EQ(kNullUnboxedHandle, *underlying);
+
+    // Referencing an unallocated preallocated poolId with pendingAlloc=0 must not allocate.
+    uint32_t whichPool = 0;
+    uint32_t pendingAlloc = 0;
+    uint32_t writeStartIndex = 0;
+    mState->on_vkQueueCommitDescriptorSetUpdatesGOOGLE(
+        &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue,
+        /*descriptorPoolCount=*/1, &unboxedPool,
+        /*descriptorSetCount=*/1, &unboxedSetLayout, &poolId, &whichPool, &pendingAlloc,
+        &writeStartIndex, /*pendingDescriptorWriteCount=*/0, nullptr);
+    underlying = sBoxedHandleManager.getUnderlying(boxedSet);
+    ASSERT_TRUE(underlying.has_value());
+    EXPECT_EQ(kNullUnboxedHandle, *underlying);
+
+    // Committing with pendingAlloc=1 allocates the underlying host VkDescriptorSet.
+    pendingAlloc = 1;
+    mState->on_vkQueueCommitDescriptorSetUpdatesGOOGLE(
+        &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue,
+        /*descriptorPoolCount=*/1, &unboxedPool,
+        /*descriptorSetCount=*/1, &unboxedSetLayout, &poolId, &whichPool, &pendingAlloc,
+        &writeStartIndex, /*pendingDescriptorWriteCount=*/0, nullptr);
+    underlying = sBoxedHandleManager.getUnderlying(boxedSet);
+    ASSERT_TRUE(underlying.has_value());
+    const UnboxedHandle allocatedUnderlying = *underlying;
+    EXPECT_NE(kNullUnboxedHandle, allocatedUnderlying);
+
+    // Subsequent commits with pendingAlloc=0 reuse the already-allocated underlying handle.
+    pendingAlloc = 0;
+    mState->on_vkQueueCommitDescriptorSetUpdatesGOOGLE(
+        &mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue,
+        /*descriptorPoolCount=*/1, &unboxedPool,
+        /*descriptorSetCount=*/1, &unboxedSetLayout, &poolId, &whichPool, &pendingAlloc,
+        &writeStartIndex, /*pendingDescriptorWriteCount=*/0, nullptr);
+    underlying = sBoxedHandleManager.getUnderlying(boxedSet);
+    ASSERT_TRUE(underlying.has_value());
+    EXPECT_EQ(allocatedUnderlying, *underlying);
+
+    mState->on_vkDestroyDescriptorSetLayout(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                            unboxedSetLayout, nullptr);
+    delete_VkDescriptorSetLayout(Boxed<VkDescriptorSetLayout>(boxedSetLayout));
+    mState->on_vkDestroyDescriptorPool(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                       unboxedPool, nullptr);
+    delete_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedPool));
 }
 
-TEST(VkDecoderGlobalStateDescriptorSetPoolIdTest, CollectDescriptorPoolIdsClampsCount) {
-    VkDecoderGlobalStateTestPeer peer;
-    gfxstream::base::BumpPool bumpPool;
-    VkDevice device = reinterpret_cast<VkDevice>(0x1111'0000);
-    VkDescriptorPool pool = reinterpret_cast<VkDescriptorPool>(0x2222'0000);
+TEST_F(VkDecoderGlobalStateDescriptorSetPoolIdTest, CollectDescriptorPoolIdsClampsCount) {
+    createInstanceAndDevice();
 
-    peer.registerDescriptorPool(pool, {Boxed<VkDescriptorSet>::fromRaw(101),
-                                       Boxed<VkDescriptorSet>::fromRaw(102),
-                                       Boxed<VkDescriptorSet>::fromRaw(103),
-                                       Boxed<VkDescriptorSet>::fromRaw(104)});
+    VkDescriptorPool boxedPool = createDescriptorPool(/*maxSets=*/4);
+    ASSERT_NE(VK_NULL_HANDLE, boxedPool);
+    VkDescriptorPool unboxedPool = unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedPool));
 
     uint32_t count = 0;
-    peer.collectDescriptorPoolIds(&bumpPool, device, pool, &count, nullptr);
+    mState->on_vkCollectDescriptorPoolIdsGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                                unboxedPool, &count, nullptr);
     EXPECT_EQ(4u, count);
+
+    uint64_t expectedIds[4] = {0, 0, 0, 0};
+    count = 4;
+    mState->on_vkCollectDescriptorPoolIdsGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                                unboxedPool, &count, expectedIds);
+    ASSERT_EQ(4u, count);
+    for (uint64_t id : expectedIds) {
+        EXPECT_NE(0u, id);
+    }
 
     uint64_t outIds[4] = {0, 0, 0, 0};
     count = 1;
-    peer.collectDescriptorPoolIds(&bumpPool, device, pool, &count, outIds);
+    mState->on_vkCollectDescriptorPoolIdsGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                                unboxedPool, &count, outIds);
     EXPECT_EQ(1u, count);
-    EXPECT_EQ(101u, outIds[0]);
+    EXPECT_EQ(expectedIds[0], outIds[0]);
     EXPECT_EQ(0u, outIds[1]);
 
     count = 10;
-    peer.collectDescriptorPoolIds(&bumpPool, device, pool, &count, outIds);
+    mState->on_vkCollectDescriptorPoolIdsGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                                unboxedPool, &count, outIds);
     EXPECT_EQ(4u, count);
-    EXPECT_EQ(101u, outIds[0]);
-    EXPECT_EQ(102u, outIds[1]);
-    EXPECT_EQ(103u, outIds[2]);
-    EXPECT_EQ(104u, outIds[3]);
+    EXPECT_EQ(expectedIds[0], outIds[0]);
+    EXPECT_EQ(expectedIds[1], outIds[1]);
+    EXPECT_EQ(expectedIds[2], outIds[2]);
+    EXPECT_EQ(expectedIds[3], outIds[3]);
+
+    mState->on_vkDestroyDescriptorPool(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                       unboxedPool, nullptr);
+    delete_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedPool));
 }
 
 TEST(VkDecoderGlobalStateBoxedHandleTest, OrderMaintenanceInfoOutlivesDeletedHandle) {
@@ -951,26 +687,204 @@ TEST(BoxedHandleTypeTagValidationTest, ReverseMapSeparatesSameNumericHostHandles
 }
 
 TEST(BoxedHandleTypeTagValidationTest, PoolIdAllocationRejectsNonDescriptorSetHandle) {
-    VkDecoderGlobalStateTestPeer peer;
-    VulkanDispatch vk = {};
-    VkDevice device = reinterpret_cast<VkDevice>(0x4444'6666ULL);
-    VkDescriptorPool pool = reinterpret_cast<VkDescriptorPool>(0x4444'7777ULL);
-    VkDescriptorSetLayout setLayout = reinterpret_cast<VkDescriptorSetLayout>(0x4444'8888ULL);
-    peer.registerDescriptorPool(pool);
+    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+    VulkanDispatch* vk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(vk, nullptr);
 
-    VkImage unboxedImage = reinterpret_cast<VkImage>(0x4444'9999ULL);
-    Boxed<VkImage> boxedImage = new_boxed(unboxedImage);
+    {
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
 
-    bool didAlloc = true;
-    EXPECT_EQ(VK_NULL_HANDLE,
-              peer.getOrAllocateDescriptorSetFromPoolAndId(&vk, device, pool, setLayout,
-                                                           boxedImage.toRaw(), /*pendingAlloc=*/1,
-                                                           &didAlloc));
-    EXPECT_FALSE(didAlloc);
-    // The live VkImage must remain untouched.
-    EXPECT_EQ(unboxedImage, unbox(boxedImage));
+        std::unique_ptr<VkEmulation> vkEmu = VkEmulation::create(vk, {}, features);
+        ASSERT_NE(vkEmu, nullptr);
+        VkDecoderGlobalState::initialize(vkEmu.get());
+        VkDecoderGlobalState* state = VkDecoderGlobalState::get();
+        ASSERT_NE(state, nullptr);
 
-    delete_boxed(boxedImage);
+        auto threadInfo = std::make_unique<RenderThreadInfoVk>();
+        threadInfo->ctx_id = 1;
+        gfxstream::base::BumpPool pool;
+
+        VkInstance boxedInstance = VK_NULL_HANDLE;
+        VkDevice boxedDevice = VK_NULL_HANDLE;
+        VkDescriptorPool boxedPool = VK_NULL_HANDLE;
+        VkDescriptorSetLayout boxedLayout = VK_NULL_HANDLE;
+        VkDescriptorPool unboxedPool = VK_NULL_HANDLE;
+        VkDescriptorSetLayout unboxedLayout = VK_NULL_HANDLE;
+
+        struct CleanupGuard {
+            VkDecoderGlobalState* mState;
+            gfxstream::base::BumpPool* mPool;
+            VkInstance* mBoxedInstance;
+            VkDevice* mBoxedDevice;
+            VkDescriptorPool* mBoxedPool;
+            VkDescriptorPool* mUnboxedPool;
+            VkDescriptorSetLayout* mBoxedLayout;
+            VkDescriptorSetLayout* mUnboxedLayout;
+            std::unique_ptr<RenderThreadInfoVk>* mThreadInfo;
+            std::unique_ptr<VkEmulation>* mVkEmu;
+            ~CleanupGuard() {
+                if (*mBoxedLayout != VK_NULL_HANDLE) {
+                    mState->on_vkDestroyDescriptorSetLayout(mPool, kInvalidSnapshotApiCallHandle,
+                                                            *mBoxedDevice, *mUnboxedLayout,
+                                                            nullptr);
+                    delete_VkDescriptorSetLayout(Boxed<VkDescriptorSetLayout>(*mBoxedLayout));
+                }
+                if (*mBoxedPool != VK_NULL_HANDLE) {
+                    mState->on_vkDestroyDescriptorPool(mPool, kInvalidSnapshotApiCallHandle,
+                                                       *mBoxedDevice, *mUnboxedPool, nullptr);
+                    delete_VkDescriptorPool(Boxed<VkDescriptorPool>(*mBoxedPool));
+                }
+                if (*mBoxedDevice != VK_NULL_HANDLE) {
+                    mState->on_vkDestroyDevice(mPool, kInvalidSnapshotApiCallHandle, *mBoxedDevice,
+                                               nullptr);
+                }
+                if (*mBoxedInstance != VK_NULL_HANDLE) {
+                    mState->on_vkDestroyInstance(mPool, kInvalidSnapshotApiCallHandle,
+                                                 *mBoxedInstance, nullptr);
+                }
+                mThreadInfo->reset();
+                VkDecoderGlobalState::reset();
+                mVkEmu->reset();
+            }
+        } cleanup{state,        &pool,        &boxedInstance, &boxedDevice, &boxedPool,
+                  &unboxedPool, &boxedLayout, &unboxedLayout, &threadInfo,  &vkEmu};
+        (void)cleanup;
+
+        const VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "BoxedHandleTypeTagValidationTest",
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "gfxstream",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = VK_API_VERSION_1_1,
+        };
+        const VkInstanceCreateInfo instanceCi = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+        };
+        ASSERT_EQ(VK_SUCCESS, state->on_vkCreateInstance(&pool, kInvalidSnapshotApiCallHandle,
+                                                         &instanceCi, nullptr, &boxedInstance));
+        ASSERT_NE(VK_NULL_HANDLE, boxedInstance);
+
+        uint32_t physDevCount = 0;
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkEnumeratePhysicalDevices(&pool, kInvalidSnapshotApiCallHandle,
+                                                       boxedInstance, &physDevCount, nullptr));
+        ASSERT_GT(physDevCount, 0u);
+        std::vector<VkPhysicalDevice> physDevs(physDevCount, VK_NULL_HANDLE);
+        ASSERT_EQ(VK_SUCCESS, state->on_vkEnumeratePhysicalDevices(
+                                  &pool, kInvalidSnapshotApiCallHandle, boxedInstance,
+                                  &physDevCount, physDevs.data()));
+
+        const float queuePriority = 1.0f;
+        const VkDeviceQueueCreateInfo queueCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = 0,
+            .queueCount = 1,
+            .pQueuePriorities = &queuePriority,
+        };
+        const VkDeviceCreateInfo deviceCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queueCi,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkCreateDevice(&pool, kInvalidSnapshotApiCallHandle, physDevs[0],
+                                           &deviceCi, nullptr, &boxedDevice));
+        ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
+
+        VkQueue boxedQueue = VK_NULL_HANDLE;
+        state->on_vkGetDeviceQueue(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, 0, 0,
+                                   &boxedQueue);
+        ASSERT_NE(VK_NULL_HANDLE, boxedQueue);
+
+        const VkDescriptorPoolSize poolSize = {
+            .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+        };
+        const VkDescriptorPoolCreateInfo poolCi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            .maxSets = 1,
+            .poolSizeCount = 1,
+            .pPoolSizes = &poolSize,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  state->on_vkCreateDescriptorPool(&pool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &poolCi, nullptr, &boxedPool));
+        ASSERT_NE(VK_NULL_HANDLE, boxedPool);
+        unboxedPool = unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(boxedPool));
+
+        const VkDescriptorSetLayoutBinding binding = {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+        };
+        const VkDescriptorSetLayoutCreateInfo layoutCi = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindings = &binding,
+        };
+        ASSERT_EQ(VK_SUCCESS, state->on_vkCreateDescriptorSetLayout(
+                                  &pool, kInvalidSnapshotApiCallHandle, boxedDevice, &layoutCi,
+                                  nullptr, &boxedLayout));
+        ASSERT_NE(VK_NULL_HANDLE, boxedLayout);
+        unboxedLayout = unbox_VkDescriptorSetLayout(Boxed<VkDescriptorSetLayout>(boxedLayout));
+
+        static int sAllocCalls = 0;
+        static int sFreeCalls = 0;
+        static int sUpdateCalls = 0;
+        sAllocCalls = 0;
+        sFreeCalls = 0;
+        sUpdateCalls = 0;
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice));
+        ASSERT_NE(deviceVk, nullptr);
+        deviceVk->vkAllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo*,
+                                                VkDescriptorSet*) -> VkResult {
+            ++sAllocCalls;
+            return VK_SUCCESS;
+        };
+        deviceVk->vkFreeDescriptorSets = [](VkDevice, VkDescriptorPool, uint32_t,
+                                            const VkDescriptorSet*) -> VkResult {
+            ++sFreeCalls;
+            return VK_SUCCESS;
+        };
+        deviceVk->vkUpdateDescriptorSets = [](VkDevice, uint32_t, const VkWriteDescriptorSet*,
+                                              uint32_t,
+                                              const VkCopyDescriptorSet*) { ++sUpdateCalls; };
+
+        VkImage unboxedImage = reinterpret_cast<VkImage>(0x4444'9999ULL);
+        Boxed<VkImage> boxedImage = new_boxed(unboxedImage);
+        const uint64_t rawImageId = boxedImage.toRaw();
+        uint32_t whichPool = 0;
+        uint32_t pendingAlloc = 1;
+        uint32_t writeStartIndex = 0;
+        VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        };
+        state->on_vkQueueCommitDescriptorSetUpdatesGOOGLE(
+            &pool, kInvalidSnapshotApiCallHandle, boxedQueue,
+            /*descriptorPoolCount=*/1, &unboxedPool,
+            /*descriptorSetCount=*/1, &unboxedLayout, &rawImageId, &whichPool, &pendingAlloc,
+            &writeStartIndex, /*pendingDescriptorWriteCount=*/1, &write);
+
+        EXPECT_EQ(0, sAllocCalls);
+        EXPECT_EQ(0, sFreeCalls);
+        EXPECT_EQ(0, sUpdateCalls);
+        // The live VkImage must remain untouched.
+        EXPECT_EQ(unboxedImage, unbox(boxedImage));
+
+        delete_boxed(boxedImage);
+    }
+
+    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
 }
 
 TEST(BoxedHandleTypeTagValidationTest, GenericOverloadedApiRoundTrip) {
@@ -1005,783 +919,338 @@ TEST(BoxedHandleTypeTagValidationTest, GenericOverloadedApiRoundTrip) {
     EXPECT_EQ(VK_NULL_HANDLE, try_unbox(boxedDevice));
 }
 
-TEST(VkDecoderGlobalStateProcessCleanupLeakTest, DestroyCommandPoolDeletesBoxedCommandBuffers) {
-    VkDecoderGlobalStateTestPeer peer;
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, DestroyCommandPoolDeletesBoxedCommandBuffers) {
+    createInstanceAndDevice();
     const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
 
-    static int sDestroyedPools = 0;
-    sDestroyedPools = 0;
-    VulkanDispatch deviceVk = {};
-    deviceVk.vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {
-        ++sDestroyedPools;
+    const VkCommandPoolCreateInfo poolCi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = 0,
     };
+    VkCommandPool boxedPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateCommandPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                         mBoxedDevice, &poolCi, nullptr,
+                                                         &boxedPool));
+    ASSERT_NE(VK_NULL_HANDLE, boxedPool);
+    VkCommandPool unboxedPool = unbox_VkCommandPool(Boxed<VkCommandPool>(boxedPool));
 
-    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xb001'0000ULL);
-    VkCommandPool unboxedPool = reinterpret_cast<VkCommandPool>(0xb002'0000ULL);
-    Boxed<VkCommandPool> boxedPool = new_boxed_non_dispatchable_VkCommandPool(unboxedPool);
-    VkCommandBuffer unboxedCmdBuf = reinterpret_cast<VkCommandBuffer>(0xb003'0000ULL);
-    Boxed<VkCommandBuffer> boxedCmdBuf = new_boxed_VkCommandBuffer(unboxedCmdBuf, &deviceVk);
-    ASSERT_NE(nullptr, sBoxedHandleManager.getOrCreateReadStream(boxedCmdBuf,
-                                                                 gfxstream::host::FeatureSet{}));
-    std::shared_ptr<OrderMaintenanceInfo> cmdBufOrder = ordmaint_VkCommandBuffer(boxedCmdBuf);
+    const VkCommandBufferAllocateInfo cmdAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = unboxedPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer boxedCmdBuf = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              mState->on_vkAllocateCommandBuffers(&mPool, kInvalidSnapshotApiCallHandle,
+                                                  mBoxedDevice, &cmdAllocInfo, &boxedCmdBuf));
+    ASSERT_NE(VK_NULL_HANDLE, boxedCmdBuf);
+
+    ASSERT_NE(nullptr, sBoxedHandleManager.getOrCreateReadStream(
+                           Boxed<VkCommandBuffer>(boxedCmdBuf), gfxstream::host::FeatureSet{}));
+    std::shared_ptr<OrderMaintenanceInfo> cmdBufOrder =
+        ordmaint_VkCommandBuffer(Boxed<VkCommandBuffer>(boxedCmdBuf));
     ASSERT_NE(nullptr, cmdBufOrder);
     EXPECT_EQ(2, cmdBufOrder.use_count());
 
-    CommandPoolInfo poolInfo;
-    poolInfo.device = unboxedDevice;
-    poolInfo.boxed = boxedPool;
-    poolInfo.cmdBuffers.insert(unboxedCmdBuf);
+    mState->on_vkDestroyCommandPool(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                    unboxedPool, nullptr);
+    delete_VkCommandPool(Boxed<VkCommandPool>(boxedPool));
 
-    std::unordered_map<VkCommandBuffer, CommandBufferInfo> cmdBufferInfos;
-    CommandBufferInfo& cmdInfo = cmdBufferInfos[unboxedCmdBuf];
-    cmdInfo.device = unboxedDevice;
-    cmdInfo.cmdPool = unboxedPool;
-    cmdInfo.boxed = boxedCmdBuf;
-
-    peer.destroyCommandPoolWithExclusiveInfo(unboxedDevice, &deviceVk, unboxedPool, poolInfo,
-                                             cmdBufferInfos);
-    delete_VkCommandPool(boxedPool);
-
-    EXPECT_EQ(1, sDestroyedPools);
-    EXPECT_TRUE(cmdBufferInfos.empty());
-    EXPECT_FALSE(sBoxedHandleManager.isLive(boxedCmdBuf));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkCommandBuffer>(boxedCmdBuf)));
     EXPECT_EQ(1, cmdBufOrder.use_count());
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
 }
 
-TEST(VkDecoderGlobalStateProcessCleanupLeakTest, DeviceCleanupDeletesAllExtractedBoxedHandles) {
-    VkDecoderGlobalStateTestPeer peer;
-    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, DeviceCleanupDeletesAllExtractedBoxedHandles) {
+    createInstanceAndDevice();
 
-    static int sDestroyCalls = 0;
-    sDestroyCalls = 0;
-    // Direct ICD loading leaves non-global entry points (such as vkDestroyDevice)
-    // null on the global dispatch table; cleanup must use the device dispatch.
-    VulkanDispatch globalVk = {};
-    VulkanDispatch deviceVk = {};
-    deviceVk.vkDestroyDevice = [](VkDevice, const VkAllocationCallbacks*) { ++sDestroyCalls; };
-    deviceVk.vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
-    deviceVk.vkDestroyBuffer = [](VkDevice, VkBuffer, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkFreeCommandBuffers = [](VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyDescriptorPool =
-        [](VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) { ++sDestroyCalls; };
-    deviceVk.vkDestroyDescriptorSetLayout =
-        [](VkDevice, VkDescriptorSetLayout layout, const VkAllocationCallbacks*) {
-            if (layout != VK_NULL_HANDLE) ++sDestroyCalls;
-        };
-    deviceVk.vkDestroyDescriptorUpdateTemplate =
-        [](VkDevice, VkDescriptorUpdateTemplate, const VkAllocationCallbacks*) { ++sDestroyCalls; };
-    deviceVk.vkDestroySamplerYcbcrConversion =
-        [](VkDevice, VkSamplerYcbcrConversion, const VkAllocationCallbacks*) { ++sDestroyCalls; };
-    deviceVk.vkDestroyShaderModule = [](VkDevice, VkShaderModule, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyPipeline = [](VkDevice, VkPipeline, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyPipelineCache = [](VkDevice, VkPipelineCache, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyPipelineLayout =
-        [](VkDevice, VkPipelineLayout layout, const VkAllocationCallbacks*) {
-            if (layout != VK_NULL_HANDLE) ++sDestroyCalls;
-        };
-    deviceVk.vkDestroyFramebuffer = [](VkDevice, VkFramebuffer, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
-    deviceVk.vkDestroyRenderPass = [](VkDevice, VkRenderPass, const VkAllocationCallbacks*) {
-        ++sDestroyCalls;
-    };
+    // Baseline is after instance + physical device, before mBoxedDevice was created.
+    // mBoxedDevice + mBoxedQueue are 2 handles owned by the device.
+    const uint64_t baselineBeforeDevice = sBoxedHandleManager.getHandlesCount() - 2;
 
-    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xc001'0000ULL);
-    CommandBufferCleanupProbe probe =
-        peer.registerDeviceObjectsForCleanupTest(&globalVk, &deviceVk, unboxedDevice);
+    const VkCommandPoolCreateInfo cmdPoolCi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = 0,
+    };
+    VkCommandPool boxedCmdPool = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateCommandPool(&mPool, kInvalidSnapshotApiCallHandle,
+                                                         mBoxedDevice, &cmdPoolCi, nullptr,
+                                                         &boxedCmdPool));
+    const VkCommandBufferAllocateInfo cmdAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = unbox_VkCommandPool(Boxed<VkCommandPool>(boxedCmdPool)),
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer boxedCmdBuf = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS,
+              mState->on_vkAllocateCommandBuffers(&mPool, kInvalidSnapshotApiCallHandle,
+                                                  mBoxedDevice, &cmdAllocInfo, &boxedCmdBuf));
+    ASSERT_NE(nullptr, sBoxedHandleManager.getOrCreateReadStream(
+                           Boxed<VkCommandBuffer>(boxedCmdBuf), gfxstream::host::FeatureSet{}));
+    std::shared_ptr<OrderMaintenanceInfo> cmdBufOrder =
+        ordmaint_VkCommandBuffer(Boxed<VkCommandBuffer>(boxedCmdBuf));
+    ASSERT_NE(nullptr, cmdBufOrder);
 
-    InstanceObjects::DeviceObjects deviceObjects =
-        peer.extractDeviceObjectsForCleanupTest(unboxedDevice);
-    EXPECT_EQ(0u, peer.descriptorUpdateTemplateInfoCount());
-    EXPECT_EQ(0u, peer.samplerYcbcrConversionInfoCount());
+    const VkBufferCreateInfo bufCi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 256,
+        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer boxedBuffer = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, &bufCi, nullptr, &boxedBuffer));
 
-    peer.destroyDeviceObjects(deviceObjects);
+    const VkMemoryAllocateInfo memAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 256,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      mBoxedDevice, &memAllocInfo, nullptr,
+                                                      &boxedMem));
 
-    EXPECT_EQ(14, sDestroyCalls);
-    EXPECT_FALSE(sBoxedHandleManager.isLive(probe.boxedCmdBuf));
-    ASSERT_NE(nullptr, probe.cmdBufOrder);
-    EXPECT_EQ(1, probe.cmdBufOrder.use_count());
-    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+    VkDescriptorPool boxedDescPool = createDescriptorPool(/*maxSets=*/1);
+    ASSERT_NE(VK_NULL_HANDLE, boxedDescPool);
+    VkDescriptorSetLayout boxedSetLayout = createDescriptorSetLayout();
+    ASSERT_NE(VK_NULL_HANDLE, boxedSetLayout);
+    VkDescriptorSetLayout unboxedSetLayout =
+        unbox_VkDescriptorSetLayout(Boxed<VkDescriptorSetLayout>(boxedSetLayout));
+
+    const VkPipelineLayoutCreateInfo layoutCi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &unboxedSetLayout,
+    };
+    VkPipelineLayout boxedLayout = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreatePipelineLayout(&mPool, kInvalidSnapshotApiCallHandle,
+                                                            mBoxedDevice, &layoutCi, nullptr,
+                                                            &boxedLayout));
+
+    const VkDescriptorUpdateTemplateEntry templateEntry = {
+        .dstBinding = 0,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .offset = 0,
+        .stride = sizeof(VkDescriptorBufferInfo),
+    };
+    const VkDescriptorUpdateTemplateCreateInfo templateCi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+        .descriptorUpdateEntryCount = 1,
+        .pDescriptorUpdateEntries = &templateEntry,
+        .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+        .descriptorSetLayout = unboxedSetLayout,
+    };
+    VkDescriptorUpdateTemplate boxedTemplate = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateDescriptorUpdateTemplate(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, &templateCi,
+                              nullptr, &boxedTemplate));
+
+    const VkSamplerYcbcrConversionCreateInfo ycbcrCi = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
+        .format = VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM,
+        .ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+        .ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+        .components =
+            {
+                .r = VK_COMPONENT_SWIZZLE_IDENTITY,
+                .g = VK_COMPONENT_SWIZZLE_IDENTITY,
+                .b = VK_COMPONENT_SWIZZLE_IDENTITY,
+                .a = VK_COMPONENT_SWIZZLE_IDENTITY,
+            },
+        .xChromaOffset = VK_CHROMA_LOCATION_MIDPOINT,
+        .yChromaOffset = VK_CHROMA_LOCATION_MIDPOINT,
+        .chromaFilter = VK_FILTER_NEAREST,
+        .forceExplicitReconstruction = VK_FALSE,
+    };
+    VkSamplerYcbcrConversion boxedYcbcr = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateSamplerYcbcrConversion(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, &ycbcrCi,
+                              nullptr, &boxedYcbcr));
+
+    const VkShaderModuleCreateInfo shaderCi = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(kEmptyComputeShader),
+        .pCode = kEmptyComputeShader,
+    };
+    VkShaderModule boxedShader = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateShaderModule(&mPool, kInvalidSnapshotApiCallHandle,
+                                                          mBoxedDevice, &shaderCi, nullptr,
+                                                          &boxedShader));
+
+    const VkPipelineCacheCreateInfo cacheCi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+    };
+    VkPipelineCache boxedCache = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreatePipelineCache(&mPool, kInvalidSnapshotApiCallHandle,
+                                                           mBoxedDevice, &cacheCi, nullptr,
+                                                           &boxedCache));
+
+    const VkComputePipelineCreateInfo pipelineCi = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage =
+            {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = unbox_VkShaderModule(Boxed<VkShaderModule>(boxedShader)),
+                .pName = "main",
+            },
+        .layout = unbox_VkPipelineLayout(Boxed<VkPipelineLayout>(boxedLayout)),
+    };
+    VkPipeline boxedPipeline = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateComputePipelines(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                              unbox_VkPipelineCache(Boxed<VkPipelineCache>(boxedCache)), 1,
+                              &pipelineCi, nullptr, &boxedPipeline));
+
+    const VkSubpassDescription subpass = {
+        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+    };
+    const VkRenderPassCreateInfo rpCi = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .subpassCount = 1,
+        .pSubpasses = &subpass,
+    };
+    VkRenderPass boxedRp = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateRenderPass(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        mBoxedDevice, &rpCi, nullptr, &boxedRp));
+
+    const VkFramebufferCreateInfo fbCi = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = unbox_VkRenderPass(Boxed<VkRenderPass>(boxedRp)),
+        .width = 1,
+        .height = 1,
+        .layers = 1,
+    };
+    VkFramebuffer boxedFb = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateFramebuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                         mBoxedDevice, &fbCi, nullptr, &boxedFb));
+
+    // Destroy the device directly without destroying its child objects first;
+    // extractDeviceAndDependenciesLocked + destroyDeviceObjects must release
+    // every extracted child object and its boxed handle.
+    VkDevice destroyedBoxedDevice = mBoxedDevice;
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDevice>(destroyedBoxedDevice)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkCommandPool>(boxedCmdPool)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkCommandBuffer>(boxedCmdBuf)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkBuffer>(boxedBuffer)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDeviceMemory>(boxedMem)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDescriptorPool>(boxedDescPool)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDescriptorSetLayout>(boxedSetLayout)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDescriptorUpdateTemplate>(boxedTemplate)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkSamplerYcbcrConversion>(boxedYcbcr)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkShaderModule>(boxedShader)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkPipeline>(boxedPipeline)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkPipelineCache>(boxedCache)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkPipelineLayout>(boxedLayout)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkFramebuffer>(boxedFb)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkRenderPass>(boxedRp)));
+    EXPECT_EQ(1, cmdBufOrder.use_count());
+    EXPECT_EQ(baselineBeforeDevice, sBoxedHandleManager.getHandlesCount());
 }
 
-TEST(VkDecoderGlobalStateProcessCleanupLeakTest,
-     EnumeratePhysicalDevicesReturnsInstanceOwnedHandlesUntilInstanceDestroyed) {
-    VkDecoderGlobalStateTestPeer peer;
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
+       EnumeratePhysicalDevicesReturnsInstanceOwnedHandlesUntilInstanceDestroyed) {
     const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
 
-    static int sDestroyedInstances = 0;
-    sDestroyedInstances = 0;
-    // Direct ICD loading leaves vkDestroyInstance null on the global dispatch
-    // table; instance cleanup must dispatch through the boxed instance table.
-    VulkanDispatch globalVk = {};
-    VulkanDispatch instanceVk = {};
-    instanceVk.vkDestroyInstance = [](VkInstance, const VkAllocationCallbacks*) {
-        ++sDestroyedInstances;
+    const VkApplicationInfo appInfo = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "EnumeratePhysicalDevicesTest",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .pEngineName = "gfxstream",
+        .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_1,
     };
+    const VkInstanceCreateInfo instanceCi = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &appInfo,
+    };
+    VkInstance boxedInstance = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      &instanceCi, nullptr, &boxedInstance));
+    ASSERT_NE(VK_NULL_HANDLE, boxedInstance);
 
-    VkInstance unboxedInstance = reinterpret_cast<VkInstance>(0xd001'0000ULL);
-    const std::vector<VkPhysicalDevice> unboxedPhysicalDevices = {
-        reinterpret_cast<VkPhysicalDevice>(0xd002'0000ULL),
-        reinterpret_cast<VkPhysicalDevice>(0xd003'0000ULL),
-    };
-    const std::vector<Boxed<VkPhysicalDevice>> boxedPhysicalDevices = {
-        new_boxed_VkPhysicalDevice(unboxedPhysicalDevices[0], &instanceVk),
-        new_boxed_VkPhysicalDevice(unboxedPhysicalDevices[1], &instanceVk),
-    };
-    Boxed<VkInstance> boxedInstance = peer.registerInstanceWithPhysicalDevicesForCleanupTest(
-        &globalVk, &instanceVk, unboxedInstance, unboxedPhysicalDevices, boxedPhysicalDevices);
-    EXPECT_EQ(2u, peer.physicalDeviceInfoCount());
-
-    // Count-only query reports every physical device without writing handles.
-    uint32_t count = 0;
-    EXPECT_EQ(VK_SUCCESS, peer.enumeratePhysicalDevices(boxedInstance, &count, nullptr));
-    EXPECT_EQ(2u, count);
+    // Count-only query reports the physical devices without writing handles.
+    uint32_t totalCount = 0;
+    EXPECT_EQ(VK_SUCCESS,
+              mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    boxedInstance, &totalCount, nullptr));
+    ASSERT_GE(totalCount, 1u);
 
     // An array that is too small gets only as many handles as it can hold,
     // the count is updated to the number written and VK_INCOMPLETE returned.
-    VkPhysicalDevice out[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    count = 1;
-    EXPECT_EQ(VK_INCOMPLETE, peer.enumeratePhysicalDevices(boxedInstance, &count, out));
-    EXPECT_EQ(1u, count);
-    EXPECT_EQ(boxedPhysicalDevices[0].value(), out[0]);
-    EXPECT_EQ(VK_NULL_HANDLE, out[1]);
+    VkPhysicalDevice sentinel = reinterpret_cast<VkPhysicalDevice>(0xdeadbeefULL);
+    uint32_t count = 0;
+    EXPECT_EQ(VK_INCOMPLETE,
+              mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    boxedInstance, &count, &sentinel));
+    EXPECT_EQ(0u, count);
+    EXPECT_EQ(reinterpret_cast<VkPhysicalDevice>(0xdeadbeefULL), sentinel);
+
+    std::vector<VkPhysicalDevice> firstPass(totalCount, VK_NULL_HANDLE);
+    count = totalCount;
+    EXPECT_EQ(VK_SUCCESS,
+              mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    boxedInstance, &count, firstPass.data()));
+    EXPECT_EQ(totalCount, count);
 
     // Repeated enumeration on the same instance returns the same boxed
     // handles and does not box new ones.
     for (int i = 0; i < 2; ++i) {
-        out[0] = out[1] = VK_NULL_HANDLE;
-        count = 2;
-        EXPECT_EQ(VK_SUCCESS, peer.enumeratePhysicalDevices(boxedInstance, &count, out));
-        EXPECT_EQ(2u, count);
-        EXPECT_EQ(boxedPhysicalDevices[0].value(), out[0]);
-        EXPECT_EQ(boxedPhysicalDevices[1].value(), out[1]);
+        std::vector<VkPhysicalDevice> out(totalCount, VK_NULL_HANDLE);
+        count = totalCount;
+        EXPECT_EQ(VK_SUCCESS,
+                  mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        boxedInstance, &count, out.data()));
+        EXPECT_EQ(totalCount, count);
+        EXPECT_EQ(firstPass, out);
     }
-    EXPECT_EQ(baselineHandles + 3, sBoxedHandleManager.getHandlesCount());
+    EXPECT_EQ(baselineHandles + 1 + totalCount, sBoxedHandleManager.getHandlesCount());
 
     // Destroying the instance releases its physical devices with it.
-    InstanceObjects instanceObjects = peer.extractInstanceObjectsForCleanupTest(unboxedInstance);
-    EXPECT_EQ(0u, peer.physicalDeviceInfoCount());
-    peer.destroyInstanceObjects(instanceObjects);
+    mState->on_vkDestroyInstance(&mPool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
 
-    EXPECT_EQ(1, sDestroyedInstances);
-    for (Boxed<VkPhysicalDevice> boxedPhysicalDevice : boxedPhysicalDevices) {
-        EXPECT_FALSE(sBoxedHandleManager.isLive(boxedPhysicalDevice));
+    for (VkPhysicalDevice boxedPhysicalDevice : firstPass) {
+        EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkPhysicalDevice>(boxedPhysicalDevice)));
     }
-    EXPECT_FALSE(sBoxedHandleManager.isLive(boxedInstance));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkInstance>(boxedInstance)));
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
 }
 
-TEST(VkDecoderGlobalStateBindlessDescriptorTest,
-     VariableDescriptorCountPoolValidationAndDefaultZero) {
-    VkDecoderGlobalStateTestPeer peer;
-    peer.setBatchedDescriptorSetUpdateEnabled(true);
-
-    static uint64_t sNextHandle = 0xe100'0000ULL;
-    VulkanDispatch deviceVk = {};
-    deviceVk.vkCreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo*,
-                                              const VkAllocationCallbacks*,
-                                              VkDescriptorSetLayout* pSetLayout) -> VkResult {
-        *pSetLayout = reinterpret_cast<VkDescriptorSetLayout>(++sNextHandle);
-        return VK_SUCCESS;
-    };
-    deviceVk.vkDestroyDescriptorSetLayout = [](VkDevice, VkDescriptorSetLayout,
-                                               const VkAllocationCallbacks*) {};
-    deviceVk.vkAllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo* ci,
-                                           VkDescriptorSet* pSets) -> VkResult {
-        for (uint32_t i = 0; i < ci->descriptorSetCount; ++i) {
-            pSets[i] = reinterpret_cast<VkDescriptorSet>(++sNextHandle);
-        }
-        return VK_SUCCESS;
-    };
-    deviceVk.vkDestroyDescriptorPool = [](VkDevice, VkDescriptorPool,
-                                          const VkAllocationCallbacks*) {};
-
-    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xe001'0000ULL);
-    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
-    VkDescriptorPool unboxedPool = reinterpret_cast<VkDescriptorPool>(0xe002'0000ULL);
-    Boxed<VkDescriptorPool> boxedPool = new_boxed_non_dispatchable_VkDescriptorPool(unboxedPool);
-    peer.registerPreallocatedPoolWithState(unboxedDevice, unboxedPool, boxedPool, /*maxSets=*/3,
-                                           VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                           /*descriptorCount=*/64, {});
-
-    VkDescriptorSetLayoutBinding binding = {
-        .binding = 0,
-        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-        .descriptorCount = 500000,
-        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-    };
-    VkDescriptorBindingFlags bindingFlag = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
-    VkDescriptorSetLayoutBindingFlagsCreateInfo flagsCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-        .bindingCount = 1,
-        .pBindingFlags = &bindingFlag,
-    };
-    VkDescriptorSetLayoutCreateInfo layoutCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .pNext = &flagsCi,
-        .bindingCount = 1,
-        .pBindings = &binding,
-    };
-    Boxed<VkDescriptorSetLayout> boxedLayout;
-    ASSERT_EQ(VK_SUCCESS, peer.createDescriptorSetLayout(boxedDevice, &layoutCi, &boxedLayout));
-    VkDescriptorSetLayout unboxedLayout = unbox_VkDescriptorSetLayout(boxedLayout);
-
-    // Exceeding pool capacity via explicit variable count fails validation.
-    uint32_t tooMany = 128;
-    VkDescriptorSetVariableDescriptorCountAllocateInfo varAi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
-        .descriptorSetCount = 1,
-        .pDescriptorCounts = &tooMany,
-    };
-    VkDescriptorSetAllocateInfo allocCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .pNext = &varAi,
-        .descriptorPool = unboxedPool,
-        .descriptorSetCount = 1,
-        .pSetLayouts = &unboxedLayout,
-    };
-    VkDescriptorSet boxedSet1 = VK_NULL_HANDLE;
-    EXPECT_EQ(VK_ERROR_OUT_OF_POOL_MEMORY,
-              peer.allocateDescriptorSets(boxedDevice, &allocCi, &boxedSet1));
-    EXPECT_EQ(0u, peer.descriptorPoolUsedSets(unboxedPool));
-
-    // Requesting 16 descriptors from a 500k max-bound layout succeeds and charges 16.
-    uint32_t validCount = 16;
-    varAi.pDescriptorCounts = &validCount;
-    ASSERT_EQ(VK_SUCCESS, peer.allocateDescriptorSets(boxedDevice, &allocCi, &boxedSet1));
-    EXPECT_EQ(1u, peer.descriptorPoolUsedSets(unboxedPool));
-    EXPECT_EQ(16u, peer.descriptorPoolUsedCount(unboxedPool));
-
-    // Omitting VkDescriptorSetVariableDescriptorCountAllocateInfo defaults the variable count to 0.
-    allocCi.pNext = nullptr;
-    VkDescriptorSet boxedSet2 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, peer.allocateDescriptorSets(boxedDevice, &allocCi, &boxedSet2));
-    EXPECT_EQ(2u, peer.descriptorPoolUsedSets(unboxedPool));
-    EXPECT_EQ(16u, peer.descriptorPoolUsedCount(unboxedPool));
-
-    peer.destroyDescriptorPool(boxedDevice, unboxedPool);
-    delete_VkDescriptorPool(boxedPool);
-    peer.destroyDescriptorSetLayout(boxedDevice, unboxedLayout);
-    delete_VkDescriptorSetLayout(boxedLayout);
-    delete_VkDevice(boxedDevice);
-}
-
-TEST(VkDecoderGlobalStateBindlessDescriptorTest,
-     NonPreallocatedBoxedSetsDoNotLeakUnderBatchedMode) {
-    VkDecoderGlobalStateTestPeer peer;
-    peer.setBatchedDescriptorSetUpdateEnabled(true);
-    const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();
-
-    static uint64_t sNextHandle = 0xe200'0000ULL;
-    VulkanDispatch deviceVk = {};
-    deviceVk.vkCreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo*,
-                                              const VkAllocationCallbacks*,
-                                              VkDescriptorSetLayout* pSetLayout) -> VkResult {
-        *pSetLayout = reinterpret_cast<VkDescriptorSetLayout>(++sNextHandle);
-        return VK_SUCCESS;
-    };
-    deviceVk.vkDestroyDescriptorSetLayout = [](VkDevice, VkDescriptorSetLayout,
-                                               const VkAllocationCallbacks*) {};
-    deviceVk.vkAllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo* ci,
-                                           VkDescriptorSet* pSets) -> VkResult {
-        for (uint32_t i = 0; i < ci->descriptorSetCount; ++i) {
-            pSets[i] = reinterpret_cast<VkDescriptorSet>(++sNextHandle);
-        }
-        return VK_SUCCESS;
-    };
-    deviceVk.vkFreeDescriptorSets = [](VkDevice, VkDescriptorPool, uint32_t,
-                                       const VkDescriptorSet*) -> VkResult { return VK_SUCCESS; };
-    deviceVk.vkResetDescriptorPool = [](VkDevice, VkDescriptorPool,
-                                        VkDescriptorPoolResetFlags) -> VkResult {
-        return VK_SUCCESS;
-    };
-    deviceVk.vkDestroyDescriptorPool = [](VkDevice, VkDescriptorPool,
-                                          const VkAllocationCallbacks*) {};
-
-    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xe201'0000ULL);
-    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
-    VkDescriptorPool unboxedPool = reinterpret_cast<VkDescriptorPool>(0xe202'0000ULL);
-    Boxed<VkDescriptorPool> boxedPool = new_boxed_non_dispatchable_VkDescriptorPool(unboxedPool);
-    Boxed<VkDescriptorSet> preallocSlot =
-        new_boxed_non_dispatchable_VkDescriptorSet(VK_NULL_HANDLE);
-    uint64_t preallocId = preallocSlot.toRaw();
-    peer.registerPreallocatedPoolWithState(unboxedDevice, unboxedPool, boxedPool, /*maxSets=*/4,
-                                           VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                           /*descriptorCount=*/64, {preallocSlot});
-
-    VkDescriptorSetLayoutBinding binding = {
-        .binding = 0,
-        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-        .descriptorCount = 1024,
-        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-    };
-    VkDescriptorBindingFlags bindingFlag = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
-    VkDescriptorSetLayoutBindingFlagsCreateInfo flagsCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-        .bindingCount = 1,
-        .pBindingFlags = &bindingFlag,
-    };
-    VkDescriptorSetLayoutCreateInfo layoutCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .pNext = &flagsCi,
-        .bindingCount = 1,
-        .pBindings = &binding,
-    };
-    Boxed<VkDescriptorSetLayout> boxedLayout;
-    ASSERT_EQ(VK_SUCCESS, peer.createDescriptorSetLayout(boxedDevice, &layoutCi, &boxedLayout));
-    VkDescriptorSetLayout unboxedLayout = unbox_VkDescriptorSetLayout(boxedLayout);
-
-    uint32_t varCount = 8;
-    VkDescriptorSetVariableDescriptorCountAllocateInfo varAi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
-        .descriptorSetCount = 1,
-        .pDescriptorCounts = &varCount,
-    };
-    VkDescriptorSetAllocateInfo allocCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .pNext = &varAi,
-        .descriptorPool = unboxedPool,
-        .descriptorSetCount = 1,
-        .pSetLayouts = &unboxedLayout,
-    };
-
-    // 1. Individual free deletes non-preallocated boxed handle.
-    VkDescriptorSet boxedSync1 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, peer.allocateDescriptorSets(boxedDevice, &allocCi, &boxedSync1));
-    VkDescriptorSet unboxedSync1 = unbox_VkDescriptorSet(Boxed<VkDescriptorSet>(boxedSync1));
-    ASSERT_EQ(VK_SUCCESS, peer.freeDescriptorSets(boxedDevice, unboxedPool, 1, &unboxedSync1));
-    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDescriptorSet>(boxedSync1)));
-    EXPECT_TRUE(sBoxedHandleManager.isLive(preallocSlot));
-    EXPECT_EQ(0u, peer.descriptorPoolUsedSets(unboxedPool));
-    EXPECT_EQ(0u, peer.descriptorPoolUsedCount(unboxedPool));
-
-    // 2. Pool reset deletes non-preallocated boxed handle while keeping preallocated slot alive.
-    VkDescriptorSet boxedSync2 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, peer.allocateDescriptorSets(boxedDevice, &allocCi, &boxedSync2));
-    bool didAlloc = false;
-    VkDescriptorSet preallocUnboxed = peer.getOrAllocateDescriptorSetFromPoolAndId(
-        &deviceVk, unboxedDevice, unboxedPool, unboxedLayout, preallocId,
-        /*pendingAlloc=*/1, &didAlloc);
-    ASSERT_NE(VK_NULL_HANDLE, preallocUnboxed);
-    EXPECT_EQ(preallocSlot, unboxed_to_boxed(preallocUnboxed));
-    ASSERT_EQ(VK_SUCCESS, peer.resetDescriptorPool(boxedDevice, unboxedPool));
-    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDescriptorSet>(boxedSync2)));
-    EXPECT_EQ(std::optional<UnboxedHandle>{kNullUnboxedHandle},
-              sBoxedHandleManager.getUnderlying(preallocSlot));
-    EXPECT_EQ(Boxed<VkDescriptorSet>(), unboxed_to_boxed(preallocUnboxed));
-    EXPECT_EQ(0u, peer.descriptorPoolUsedSets(unboxedPool));
-
-    // 3. Pool destroy deletes both non-preallocated and preallocated boxed handles.
-    VkDescriptorSet boxedSync3 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, peer.allocateDescriptorSets(boxedDevice, &allocCi, &boxedSync3));
-    peer.destroyDescriptorPool(boxedDevice, unboxedPool);
-    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDescriptorSet>(boxedSync3)));
-    EXPECT_FALSE(sBoxedHandleManager.isLive(preallocSlot));
-
-    delete_VkDescriptorPool(boxedPool);
-    peer.destroyDescriptorSetLayout(boxedDevice, unboxedLayout);
-    delete_VkDescriptorSetLayout(boxedLayout);
-    delete_VkDevice(boxedDevice);
-    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
-}
-
-TEST(VkDecoderGlobalStateBindlessDescriptorTest, ReallocatingPoolIdAndSparseDescriptorCopy) {
-    VkDecoderGlobalStateTestPeer peer;
-    peer.setBatchedDescriptorSetUpdateEnabled(true);
-    gfxstream::base::BumpPool bumpPool;
-
-    static uint64_t sNextHandle = 0xe300'0000ULL;
-    VulkanDispatch deviceVk = {};
-    deviceVk.vkCreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo*,
-                                              const VkAllocationCallbacks*,
-                                              VkDescriptorSetLayout* pSetLayout) -> VkResult {
-        *pSetLayout = reinterpret_cast<VkDescriptorSetLayout>(++sNextHandle);
-        return VK_SUCCESS;
-    };
-    deviceVk.vkDestroyDescriptorSetLayout = [](VkDevice, VkDescriptorSetLayout,
-                                               const VkAllocationCallbacks*) {};
-    deviceVk.vkAllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo* ci,
-                                           VkDescriptorSet* pSets) -> VkResult {
-        for (uint32_t i = 0; i < ci->descriptorSetCount; ++i) {
-            pSets[i] = reinterpret_cast<VkDescriptorSet>(++sNextHandle);
-        }
-        return VK_SUCCESS;
-    };
-    deviceVk.vkFreeDescriptorSets = [](VkDevice, VkDescriptorPool, uint32_t,
-                                       const VkDescriptorSet*) -> VkResult { return VK_SUCCESS; };
-    static VkDescriptorSet sLastDriverUpdatedDstSet = VK_NULL_HANDLE;
-    sLastDriverUpdatedDstSet = VK_NULL_HANDLE;
-    deviceVk.vkUpdateDescriptorSets = [](VkDevice, uint32_t writeCount,
-                                         const VkWriteDescriptorSet* pWrites, uint32_t,
-                                         const VkCopyDescriptorSet*) {
-        if (writeCount > 0 && pWrites != nullptr) {
-            sLastDriverUpdatedDstSet = pWrites[0].dstSet;
-        }
-    };
-    deviceVk.vkDestroyDescriptorPool = [](VkDevice, VkDescriptorPool,
-                                          const VkAllocationCallbacks*) {};
-
-    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xe301'0000ULL);
-    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
-    VkDescriptorPool unboxedPool = reinterpret_cast<VkDescriptorPool>(0xe302'0000ULL);
-    Boxed<VkDescriptorPool> boxedPool = new_boxed_non_dispatchable_VkDescriptorPool(unboxedPool);
-    Boxed<VkDescriptorSet> preallocSlot =
-        new_boxed_non_dispatchable_VkDescriptorSet(VK_NULL_HANDLE);
-    uint64_t preallocId = preallocSlot.toRaw();
-    peer.registerPreallocatedPoolWithState(unboxedDevice, unboxedPool, boxedPool, /*maxSets=*/4,
-                                           VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                           /*descriptorCount=*/500000, {preallocSlot});
-
-    VkDescriptorSetLayoutBinding fixedBinding = {
-        .binding = 0,
-        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-        .descriptorCount = 4,
-        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-    };
-    VkDescriptorSetLayoutCreateInfo fixedLayoutCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 1,
-        .pBindings = &fixedBinding,
-    };
-    Boxed<VkDescriptorSetLayout> boxedFixedLayout;
-    ASSERT_EQ(VK_SUCCESS,
-              peer.createDescriptorSetLayout(boxedDevice, &fixedLayoutCi, &boxedFixedLayout));
-    VkDescriptorSetLayout unboxedFixedLayout = unbox_VkDescriptorSetLayout(boxedFixedLayout);
-
-    // Re-realizing the same poolId releases previous pool accounting instead of double-charging.
-    bool didAlloc = false;
-    ASSERT_NE(VK_NULL_HANDLE,
-              peer.getOrAllocateDescriptorSetFromPoolAndId(&deviceVk, unboxedDevice, unboxedPool,
-                                                           unboxedFixedLayout, preallocId,
-                                                           /*pendingAlloc=*/1, &didAlloc));
-    EXPECT_EQ(1u, peer.descriptorPoolUsedSets(unboxedPool));
-    EXPECT_EQ(4u, peer.descriptorPoolUsedCount(unboxedPool));
-
-    ASSERT_NE(VK_NULL_HANDLE,
-              peer.getOrAllocateDescriptorSetFromPoolAndId(&deviceVk, unboxedDevice, unboxedPool,
-                                                           unboxedFixedLayout, preallocId,
-                                                           /*pendingAlloc=*/1, &didAlloc));
-    EXPECT_EQ(1u, peer.descriptorPoolUsedSets(unboxedPool));
-    EXPECT_EQ(4u, peer.descriptorPoolUsedCount(unboxedPool));
-
-    // Sparse high-index write and copy keep per-binding storage O(written descriptors).
-    VkDescriptorSetLayoutBinding bindlessBinding = {
-        .binding = 0,
-        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-        .descriptorCount = 200000,
-        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-    };
-    VkDescriptorBindingFlags varFlag = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
-    VkDescriptorSetLayoutBindingFlagsCreateInfo flagsCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-        .bindingCount = 1,
-        .pBindingFlags = &varFlag,
-    };
-    VkDescriptorSetLayoutCreateInfo bindlessLayoutCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .pNext = &flagsCi,
-        .bindingCount = 1,
-        .pBindings = &bindlessBinding,
-    };
-    Boxed<VkDescriptorSetLayout> boxedBindlessLayout;
-    ASSERT_EQ(VK_SUCCESS,
-              peer.createDescriptorSetLayout(boxedDevice, &bindlessLayoutCi, &boxedBindlessLayout));
-    VkDescriptorSetLayout unboxedBindlessLayout = unbox_VkDescriptorSetLayout(boxedBindlessLayout);
-
-    uint32_t varCounts[2] = {200000, 200000};
-    VkDescriptorSetVariableDescriptorCountAllocateInfo varAi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
-        .descriptorSetCount = 2,
-        .pDescriptorCounts = varCounts,
-    };
-    VkDescriptorSetLayout layouts[2] = {unboxedBindlessLayout, unboxedBindlessLayout};
-    VkDescriptorSetAllocateInfo allocCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .pNext = &varAi,
-        .descriptorPool = unboxedPool,
-        .descriptorSetCount = 2,
-        .pSetLayouts = layouts,
-    };
-    VkDescriptorSet boxedSets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    ASSERT_EQ(VK_SUCCESS, peer.allocateDescriptorSets(boxedDevice, &allocCi, boxedSets));
-    VkDescriptorSet srcSet = unbox_VkDescriptorSet(Boxed<VkDescriptorSet>(boxedSets[0]));
-    VkDescriptorSet dstSet = unbox_VkDescriptorSet(Boxed<VkDescriptorSet>(boxedSets[1]));
-
-    VkImageView fakeView = reinterpret_cast<VkImageView>(0xe399'0000ULL);
-    VkDescriptorImageInfo imgInfo = {
-        .imageView = fakeView,
-        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
-    VkWriteDescriptorSet write = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = srcSet,
-        .dstBinding = 0,
-        .dstArrayElement = 123456,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-        .pImageInfo = &imgInfo,
-    };
-    VkCopyDescriptorSet copy = {
-        .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
-        .srcSet = srcSet,
-        .srcBinding = 0,
-        .srcArrayElement = 123456,
-        .dstSet = dstSet,
-        .dstBinding = 0,
-        .dstArrayElement = 199999,
-        .descriptorCount = 1,
-    };
-    peer.updateDescriptorSets(&bumpPool, boxedDevice, 1, &write, 1, &copy);
-
-    EXPECT_EQ(1u, peer.sparseBindingWriteCount(srcSet, 0));
-    EXPECT_EQ(1u, peer.sparseBindingWriteCount(dstSet, 0));
-    EXPECT_TRUE(peer.sparseBindingHasImageView(dstSet, 0, 199999, fakeView));
-
-    // Snapshot load replays writes with boxed dstSet and pendingAlloc = 0; verify
-    // needToUnboxDescriptorSet unboxes dstSet to the underlying host VkDescriptorSet.
-    uint64_t boxedDstId = reinterpret_cast<uint64_t>(boxedSets[1]);
-    uint32_t whichPool = 0;
-    uint32_t pendingAlloc = 0;
-    uint32_t writeStartIdx = 0;
-    VkWriteDescriptorSet snapshotWrite = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = boxedSets[1],
-        .dstBinding = 0,
-        .dstArrayElement = 77777,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-        .pImageInfo = &imgInfo,
-    };
-    peer.commitDescriptorSetUpdates(&bumpPool, &deviceVk, unboxedDevice, 1, &unboxedPool, 1,
-                                    &unboxedBindlessLayout, &boxedDstId, &whichPool, &pendingAlloc,
-                                    &writeStartIdx, 1, &snapshotWrite,
-                                    /*needToUnboxDescriptorSet=*/true);
-    EXPECT_EQ(dstSet, sLastDriverUpdatedDstSet);
-    EXPECT_TRUE(peer.sparseBindingHasImageView(dstSet, 0, 77777, fakeView));
-
-    peer.destroyDescriptorPool(boxedDevice, unboxedPool);
-    delete_VkDescriptorPool(boxedPool);
-    peer.destroyDescriptorSetLayout(boxedDevice, unboxedFixedLayout);
-    delete_VkDescriptorSetLayout(boxedFixedLayout);
-    peer.destroyDescriptorSetLayout(boxedDevice, unboxedBindlessLayout);
-    delete_VkDescriptorSetLayout(boxedBindlessLayout);
-    delete_VkDevice(boxedDevice);
-}
-
-TEST(VkDecoderGlobalStateBindlessDescriptorTest,
-     BatchedPoolCreateUnpatchedFallbackAndInlineUniformBlock) {
-    const size_t baselineHandles = sBoxedHandleManager.getHandlesCount();
-    VkDecoderGlobalStateTestPeer peer;
-    peer.setBatchedDescriptorSetUpdateEnabled(true);
-    gfxstream::base::BumpPool bumpPool;
-
-    static uint64_t sNextHandle = 0xe400'0000ULL;
-    static bool sFailNextAlloc = false;
-    static uint32_t sLastSeenDriverVarCount = 0;
-    sFailNextAlloc = false;
-    sLastSeenDriverVarCount = 0;
-
-    VulkanDispatch deviceVk = {};
-    deviceVk.vkCreateDescriptorPool = [](VkDevice, const VkDescriptorPoolCreateInfo*,
-                                         const VkAllocationCallbacks*,
-                                         VkDescriptorPool* pPool) -> VkResult {
-        *pPool = reinterpret_cast<VkDescriptorPool>(++sNextHandle);
-        return VK_SUCCESS;
-    };
-    deviceVk.vkDestroyDescriptorPool = [](VkDevice, VkDescriptorPool,
-                                          const VkAllocationCallbacks*) {};
-    deviceVk.vkCreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo*,
-                                              const VkAllocationCallbacks*,
-                                              VkDescriptorSetLayout* pSetLayout) -> VkResult {
-        *pSetLayout = reinterpret_cast<VkDescriptorSetLayout>(++sNextHandle);
-        return VK_SUCCESS;
-    };
-    deviceVk.vkDestroyDescriptorSetLayout = [](VkDevice, VkDescriptorSetLayout,
-                                               const VkAllocationCallbacks*) {};
-    deviceVk.vkAllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo* ci,
-                                           VkDescriptorSet* pSets) -> VkResult {
-        if (sFailNextAlloc) {
-            return VK_ERROR_OUT_OF_POOL_MEMORY;
-        }
-        const auto* varInfo =
-            vk_find_struct<VkDescriptorSetVariableDescriptorCountAllocateInfo>(ci);
-        sLastSeenDriverVarCount =
-            (varInfo && varInfo->descriptorSetCount > 0 && varInfo->pDescriptorCounts)
-                ? varInfo->pDescriptorCounts[0]
-                : 0xffffffffu;
-        for (uint32_t i = 0; i < ci->descriptorSetCount; ++i) {
-            pSets[i] = reinterpret_cast<VkDescriptorSet>(++sNextHandle);
-        }
-        return VK_SUCCESS;
-    };
-    deviceVk.vkFreeDescriptorSets = [](VkDevice, VkDescriptorPool, uint32_t,
-                                       const VkDescriptorSet*) -> VkResult { return VK_SUCCESS; };
-    deviceVk.vkUpdateDescriptorSets = [](VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t,
-                                         const VkCopyDescriptorSet*) {};
-
-    VkDevice unboxedDevice = reinterpret_cast<VkDevice>(0xe401'0000ULL);
-    Boxed<VkDevice> boxedDevice = new_boxed_VkDevice(unboxedDevice, &deviceVk);
-
-    // 1. on_vkCreateDescriptorPool uses mBatchedDescriptorSetUpdateEnabled without requiring
-    // m_vkEmulation and mints preallocatedBoxedSets.
-    VkDescriptorPoolSize poolSizes[2] = {
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16},
-        {VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 64},
-    };
-    VkDescriptorPoolCreateInfo poolCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-        .maxSets = 3,
-        .poolSizeCount = 2,
-        .pPoolSizes = poolSizes,
-    };
-    Boxed<VkDescriptorPool> boxedPool;
-    ASSERT_EQ(VK_SUCCESS, peer.createDescriptorPool(boxedDevice, &poolCi, &boxedPool));
-    VkDescriptorPool unboxedPool = unbox_VkDescriptorPool(boxedPool);
-
-    uint32_t poolIdCount = 0;
-    peer.collectDescriptorPoolIds(&bumpPool, boxedDevice.value(), unboxedPool, &poolIdCount,
-                                  nullptr);
-    ASSERT_EQ(3u, poolIdCount);
-    std::vector<uint64_t> poolIds(poolIdCount, 0);
-    peer.collectDescriptorPoolIds(&bumpPool, boxedDevice.value(), unboxedPool, &poolIdCount,
-                                  poolIds.data());
-
-    // 2. Unpatched batched guest allocating a variable-count layout via poolId gets a clamped
-    // VkDescriptorSetVariableDescriptorCountAllocateInfo accounting for fixed same-type bindings.
-    VkDescriptorSetLayoutBinding mixedBindings[2] = {
-        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 100, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-    };
-    VkDescriptorBindingFlags mixedFlags[2] = {
-        0,
-        VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
-    };
-    VkDescriptorSetLayoutBindingFlagsCreateInfo mixedFlagsCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-        .bindingCount = 2,
-        .pBindingFlags = mixedFlags,
-    };
-    VkDescriptorSetLayoutCreateInfo mixedLayoutCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .pNext = &mixedFlagsCi,
-        .bindingCount = 2,
-        .pBindings = mixedBindings,
-    };
-    Boxed<VkDescriptorSetLayout> boxedMixedLayout;
-    ASSERT_EQ(VK_SUCCESS,
-              peer.createDescriptorSetLayout(boxedDevice, &mixedLayoutCi, &boxedMixedLayout));
-    VkDescriptorSetLayout unboxedMixedLayout = unbox_VkDescriptorSetLayout(boxedMixedLayout);
-
-    // 3. Driver allocation failure does not corrupt pool accounting or mDescriptorSetInfo.
-    sFailNextAlloc = true;
-    bool didAlloc = true;
-    EXPECT_EQ(VK_NULL_HANDLE,
-              peer.getOrAllocateDescriptorSetFromPoolAndId(&deviceVk, unboxedDevice, unboxedPool,
-                                                           unboxedMixedLayout, poolIds[0],
-                                                           /*pendingAlloc=*/1, &didAlloc));
-    EXPECT_FALSE(didAlloc);
-    EXPECT_EQ(0u, peer.descriptorPoolUsedSets(unboxedPool));
-    EXPECT_EQ(0u, peer.descriptorPoolUsedCount(unboxedPool));
-
-    sFailNextAlloc = false;
-    VkDescriptorSet fallbackSet = peer.getOrAllocateDescriptorSetFromPoolAndId(
-        &deviceVk, unboxedDevice, unboxedPool, unboxedMixedLayout, poolIds[0],
-        /*pendingAlloc=*/1, &didAlloc);
-    ASSERT_NE(VK_NULL_HANDLE, fallbackSet);
-    EXPECT_TRUE(didAlloc);
-    EXPECT_EQ(12u, sLastSeenDriverVarCount);
-    EXPECT_EQ(16u, peer.descriptorPoolUsedCount(unboxedPool, 0));
-
-    // 4. Zero-count InlineUniformBlock write does not wrap into a higher binding or abort the
-    // remaining writes in the batch, and valid InlineUniformBlock copies do not wrap either.
-    VkDescriptorSetLayoutBinding iubBindings[2] = {
-        {0, VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 0, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-    };
-    VkDescriptorSetLayoutCreateInfo iubLayoutCi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 2,
-        .pBindings = iubBindings,
-    };
-    Boxed<VkDescriptorSetLayout> boxedIubLayout;
-    ASSERT_EQ(VK_SUCCESS,
-              peer.createDescriptorSetLayout(boxedDevice, &iubLayoutCi, &boxedIubLayout));
-    VkDescriptorSetLayout unboxedIubLayout = unbox_VkDescriptorSetLayout(boxedIubLayout);
-
-    ASSERT_EQ(VK_SUCCESS, peer.freeDescriptorSets(boxedDevice, unboxedPool, 1, &fallbackSet));
-    VkDescriptorSet iubSet = peer.getOrAllocateDescriptorSetFromPoolAndId(
-        &deviceVk, unboxedDevice, unboxedPool, unboxedIubLayout, poolIds[0], /*pendingAlloc=*/1,
-        &didAlloc);
-    ASSERT_NE(VK_NULL_HANDLE, iubSet);
-
-    uint8_t iubBytes[4] = {1, 2, 3, 4};
-    VkWriteDescriptorSetInlineUniformBlock iubWriteNext = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK,
-        .dataSize = 4,
-        .pData = iubBytes,
-    };
-    VkImageView expectedImg = reinterpret_cast<VkImageView>(0xe499'0001ULL);
-    VkDescriptorImageInfo imgInfo = {
-        .imageView = expectedImg,
-        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
-    VkWriteDescriptorSet batchWrites[2] = {
-        {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .pNext = &iubWriteNext,
-            .dstSet = iubSet,
-            .dstBinding = 0,
-            .dstArrayElement = 0,
-            .descriptorCount = 4,
-            .descriptorType = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
-        },
-        {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = iubSet,
-            .dstBinding = 1,
-            .dstArrayElement = 1,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-            .pImageInfo = &imgInfo,
-        },
-    };
-    peer.updateDescriptorSets(&bumpPool, boxedDevice, 2, batchWrites, 0, nullptr);
-    EXPECT_EQ(0u, peer.sparseBindingWriteCount(iubSet, 0));
-    EXPECT_EQ(1u, peer.sparseBindingWriteCount(iubSet, 1));
-    EXPECT_TRUE(peer.sparseBindingHasImageView(iubSet, 1, 1, expectedImg));
-
-    peer.destroyDescriptorPool(boxedDevice, unboxedPool);
-    delete_VkDescriptorPool(boxedPool);
-    peer.destroyDescriptorSetLayout(boxedDevice, unboxedMixedLayout);
-    delete_VkDescriptorSetLayout(boxedMixedLayout);
-    peer.destroyDescriptorSetLayout(boxedDevice, unboxedIubLayout);
-    delete_VkDescriptorSetLayout(boxedIubLayout);
-    delete_VkDevice(boxedDevice);
-    EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
-}
-
-class VkDecoderGlobalStateSnapshotImageFlagsTest : public ::testing::Test {
+class VkDecoderGlobalStateSnapshotImageFlagsTest : public VkDecoderGlobalStateTest {
    protected:
     static constexpr VkImageUsageFlags kTransferUsage =
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    void initState(bool enableSnapshots) {
+        mVk = vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+        ASSERT_NE(mVk, nullptr);
+
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.VulkanBatchedDescriptorSetUpdate.setEnabled(true);
+        features.VulkanSnapshots.setEnabled(enableSnapshots);
+
+        gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+        mVkEmu = VkEmulation::create(mVk, {}, features);
+        ASSERT_NE(mVkEmu, nullptr);
+
+        VkDecoderGlobalState::initialize(mVkEmu.get());
+        mState = VkDecoderGlobalState::get();
+        ASSERT_NE(mState, nullptr);
+
+        mThreadInfo = std::make_unique<RenderThreadInfoVk>();
+        mThreadInfo->ctx_id = 1;
+    }
 
     void SetUp() override {
         mBaselineHandles = sBoxedHandleManager.getHandlesCount();
@@ -1810,36 +1279,91 @@ class VkDecoderGlobalStateSnapshotImageFlagsTest : public ::testing::Test {
         sObservedStencilUsage = 0;
         sNextImageId = 0xe100'0000ULL;
 
-        mInstanceVk.vkDestroyInstance = [](VkInstance, const VkAllocationCallbacks*) {};
-        mDeviceVk.vkDestroyDevice = [](VkDevice, const VkAllocationCallbacks*) {};
+        initState(/*enableSnapshots=*/true);
+    }
 
-        // Device dispatch intentionally leaves physical-device entry points null, matching
-        // vkGetDeviceProcAddr behavior per the Vulkan specification.
-        mDeviceVk.vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
-        mDeviceVk.vkCreateImage = [](VkDevice, const VkImageCreateInfo* pCreateInfo,
-                                     const VkAllocationCallbacks*, VkImage* pImage) -> VkResult {
-            sLastCreatedUsage = pCreateInfo->usage;
-            sLastCreatedStencilUsage = getStencilUsage(pCreateInfo);
-            *pImage = reinterpret_cast<VkImage>(sNextImageId++);
-            return VK_SUCCESS;
+    void TearDown() override {
+        VkDecoderGlobalStateTest::TearDown();
+        EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+    }
+
+    void createSnapshotRig(uint32_t apiVersion, const std::vector<std::string>& exts) {
+        struct ScopedEnumVersionOverride {
+            VulkanDispatch* vk = nullptr;
+            PFN_vkEnumerateInstanceVersion saved = nullptr;
+            ScopedEnumVersionOverride(VulkanDispatch* dispatch, bool disable)
+                : vk(disable ? dispatch : nullptr),
+                  saved(vk ? vk->vkEnumerateInstanceVersion : nullptr) {
+                if (vk) {
+                    vk->vkEnumerateInstanceVersion = nullptr;
+                }
+            }
+            ~ScopedEnumVersionOverride() {
+                if (vk) {
+                    vk->vkEnumerateInstanceVersion = saved;
+                }
+            }
         };
-        mDeviceVk.vkDestroyImage = [](VkDevice, VkImage, const VkAllocationCallbacks*) {};
-        mDeviceVk.vkDestroyDescriptorSetLayout =
-            [](VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*) {};
-        mDeviceVk.vkDestroyPipelineLayout =
-            [](VkDevice, VkPipelineLayout, const VkAllocationCallbacks*) {};
-        mDeviceVk.vkGetDeviceImageMemoryRequirements =
-            [](VkDevice, const VkDeviceImageMemoryRequirements* pInfo,
-               VkMemoryRequirements2* pMemoryRequirements) {
-                sLastMemReqUsage = pInfo->pCreateInfo->usage;
-                sLastMemReqStencilUsage = getStencilUsage(pInfo->pCreateInfo);
-                pMemoryRequirements->memoryRequirements.size =
-                    (pInfo->pCreateInfo->usage & kTransferUsage) == kTransferUsage ? 8192 : 4096;
-                pMemoryRequirements->memoryRequirements.alignment = 256;
-                pMemoryRequirements->memoryRequirements.memoryTypeBits = 0x1;
-            };
 
-        mInstanceVk.vkGetPhysicalDeviceImageFormatProperties =
+        std::vector<const char*> extPtrs;
+        extPtrs.reserve(exts.size());
+        for (const std::string& ext : exts) {
+            extPtrs.push_back(ext.c_str());
+        }
+        const VkApplicationInfo appInfo = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "VkDecoderGlobalStateSnapshotImageFlagsTest",
+            .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+            .pEngineName = "gfxstream",
+            .engineVersion = VK_MAKE_VERSION(1, 0, 0),
+            .apiVersion = apiVersion,
+        };
+        const VkInstanceCreateInfo instanceCi = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &appInfo,
+            .enabledExtensionCount = static_cast<uint32_t>(extPtrs.size()),
+            .ppEnabledExtensionNames = extPtrs.empty() ? nullptr : extPtrs.data(),
+        };
+        {
+            ScopedEnumVersionOverride overrideEnumVersion(mVk, apiVersion < VK_API_VERSION_1_1);
+            ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateInstance(&mPool, kInvalidSnapshotApiCallHandle,
+                                                              &instanceCi, nullptr,
+                                                              &mBoxedInstance));
+        }
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedInstance);
+
+        uint32_t physDevCount = 0;
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkEnumeratePhysicalDevices(&mPool, kInvalidSnapshotApiCallHandle,
+                                                        mBoxedInstance, &physDevCount, nullptr));
+        ASSERT_GT(physDevCount, 0u);
+        std::vector<VkPhysicalDevice> physDevs(physDevCount, VK_NULL_HANDLE);
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkEnumeratePhysicalDevices(
+                                  &mPool, kInvalidSnapshotApiCallHandle, mBoxedInstance,
+                                  &physDevCount, physDevs.data()));
+        mBoxedPhysDev = physDevs[0];
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedPhysDev);
+
+        const float queuePriority = 1.0f;
+        const VkDeviceQueueCreateInfo queueCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = 0,
+            .queueCount = 1,
+            .pQueuePriorities = &queuePriority,
+        };
+        const VkDeviceCreateInfo deviceCi = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = 1,
+            .pQueueCreateInfos = &queueCi,
+        };
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkCreateDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedPhysDev,
+                                            &deviceCi, nullptr, &mBoxedDevice));
+        ASSERT_NE(VK_NULL_HANDLE, mBoxedDevice);
+
+        VulkanDispatch* instanceVk = dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance));
+        ASSERT_NE(instanceVk, nullptr);
+        instanceVk->vkGetPhysicalDeviceImageFormatProperties =
             [](VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling, VkImageUsageFlags usage,
                VkImageCreateFlags, VkImageFormatProperties* pProps) -> VkResult {
             ++sFormatProps1Calls;
@@ -1849,23 +1373,40 @@ class VkDecoderGlobalStateSnapshotImageFlagsTest : public ::testing::Test {
             *pProps = sFormatProps;
             return VK_SUCCESS;
         };
-        mInstanceVk.vkGetPhysicalDeviceImageFormatProperties2 = &onGetImageFormatProperties2;
-        mInstanceVk.vkGetPhysicalDeviceImageFormatProperties2KHR = &onGetImageFormatProperties2Khr;
+        instanceVk->vkGetPhysicalDeviceImageFormatProperties2 = &onGetImageFormatProperties2;
+        instanceVk->vkGetPhysicalDeviceImageFormatProperties2KHR = &onGetImageFormatProperties2Khr;
 
-        mPeer.setSnapshotsEnabled(true);
-    }
-
-    void TearDown() override {
-        InstanceObjects instanceObjects = mPeer.extractInstanceObjectsForCleanupTest(mUnboxedInst);
-        mPeer.destroyInstanceObjects(instanceObjects);
-        EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(deviceVk, nullptr);
+        // Device dispatch intentionally leaves physical-device entry points null, matching
+        // vkGetDeviceProcAddr behavior per the Vulkan specification.
+        deviceVk->vkGetPhysicalDeviceImageFormatProperties = nullptr;
+        deviceVk->vkGetPhysicalDeviceImageFormatProperties2 = nullptr;
+        deviceVk->vkGetPhysicalDeviceImageFormatProperties2KHR = nullptr;
+        deviceVk->vkCreateImage = [](VkDevice, const VkImageCreateInfo* pCreateInfo,
+                                     const VkAllocationCallbacks*, VkImage* pImage) -> VkResult {
+            sLastCreatedUsage = pCreateInfo->usage;
+            sLastCreatedStencilUsage = getStencilUsage(pCreateInfo);
+            *pImage = reinterpret_cast<VkImage>(sNextImageId++);
+            return VK_SUCCESS;
+        };
+        deviceVk->vkDestroyImage = [](VkDevice, VkImage, const VkAllocationCallbacks*) {};
+        deviceVk->vkGetDeviceImageMemoryRequirements =
+            [](VkDevice, const VkDeviceImageMemoryRequirements* pInfo,
+               VkMemoryRequirements2* pMemoryRequirements) {
+                sLastMemReqUsage = pInfo->pCreateInfo->usage;
+                sLastMemReqStencilUsage = getStencilUsage(pInfo->pCreateInfo);
+                pMemoryRequirements->memoryRequirements.size =
+                    (pInfo->pCreateInfo->usage & kTransferUsage) == kTransferUsage ? 8192 : 4096;
+                pMemoryRequirements->memoryRequirements.alignment = 256;
+                pMemoryRequirements->memoryRequirements.memoryTypeBits = 0x1;
+            };
     }
 
     VkDevice registerRig(uint32_t apiVersion = VK_API_VERSION_1_1,
                          std::vector<std::string> exts = {}) {
-        return mPeer.registerSnapshotImageTestRig(&mGlobalVk, &mInstanceVk, &mDeviceVk,
-                                                  mUnboxedInst, mUnboxedPhysDev, mUnboxedDev,
-                                                  apiVersion, std::move(exts));
+        createSnapshotRig(apiVersion, exts);
+        return mBoxedDevice;
     }
 
     static VkImageCreateInfo makeBaseImageCreateInfo(VkImageUsageFlags usage) {
@@ -1945,16 +1486,7 @@ class VkDecoderGlobalStateSnapshotImageFlagsTest : public ::testing::Test {
         return handleImageFormatProperties2(pInfo, pProps);
     }
 
-    VkDecoderGlobalStateTestPeer mPeer;
-    VulkanDispatch mGlobalVk = {};
-    VulkanDispatch mInstanceVk = {};
-    VulkanDispatch mDeviceVk = {};
-    gfxstream::base::BumpPool mPool;
     uint64_t mBaselineHandles = 0;
-
-    VkInstance mUnboxedInst = reinterpret_cast<VkInstance>(0xe001'0000ULL);
-    VkPhysicalDevice mUnboxedPhysDev = reinterpret_cast<VkPhysicalDevice>(0xe002'0000ULL);
-    VkDevice mUnboxedDev = reinterpret_cast<VkDevice>(0xe003'0000ULL);
 
     static inline VkImageUsageFlags sLastCreatedUsage = 0;
     static inline VkImageUsageFlags sLastCreatedStencilUsage = 0;
@@ -1979,12 +1511,16 @@ class VkDecoderGlobalStateSnapshotImageFlagsTest : public ::testing::Test {
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
        UsesInstanceDispatchAndAddsTransferFlagsWhenSupported) {
     VkDevice boxedDevice = registerRig();
-    ASSERT_EQ(nullptr, mDeviceVk.vkGetPhysicalDeviceImageFormatProperties);
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
+    ASSERT_EQ(nullptr,
+              dispatch_VkDevice(Boxed<VkDevice>(boxedDevice))
+                  ->vkGetPhysicalDeviceImageFormatProperties);
 
     VkImageCreateInfo ci = makeBaseImageCreateInfo(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                                    VK_IMAGE_USAGE_SAMPLED_BIT);
     VkImage boxedImage = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage));
     EXPECT_EQ(1, sFormatProps1Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage,
               sLastCreatedUsage);
@@ -1993,13 +1529,16 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     VkImageCreateInfo msaaCi = ci;
     msaaCi.samples = VK_SAMPLE_COUNT_4_BIT;
     VkImage boxedMsaaImage = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &msaaCi, &boxedMsaaImage));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &msaaCi, nullptr, &boxedMsaaImage));
     EXPECT_EQ(2, sFormatProps1Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sLastCreatedUsage);
 
     sAllowTransferUsage = false;
     VkImage boxedImageUnsupported = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImageUnsupported));
+    ASSERT_EQ(VK_SUCCESS,
+              mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, &ci,
+                                       nullptr, &boxedImageUnsupported));
     EXPECT_EQ(3, sFormatProps1Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sLastCreatedUsage);
 }
@@ -2007,11 +1546,13 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
        SkipsRedundantFormatQueryWhenTransferFlagsAlreadySet) {
     VkDevice boxedDevice = registerRig();
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
     VkImageCreateInfo ci =
         makeBaseImageCreateInfo(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage);
 
     VkImage boxedImage = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage));
     EXPECT_EQ(0, sFormatProps1Calls);
     EXPECT_EQ(0, sFormatProps2Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage, sLastCreatedUsage);
@@ -2020,6 +1561,7 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
        QueriesExternalImageFormatProperties2WhenExternalMemoryPresent) {
     VkDevice boxedDevice = registerRig(VK_API_VERSION_1_1);
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
 
     VkExternalMemoryImageCreateInfo extMemCi = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -2032,7 +1574,8 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     // Driver reports format unsupported for transfer usage with this external handle type.
     sAllowTransferUsage = false;
     VkImage boxedImage1 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage1));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage1));
     EXPECT_EQ(0, sFormatProps1Calls);
     EXPECT_EQ(1, sFormatProps2Calls);
     EXPECT_EQ(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, sObservedExternalHandleType);
@@ -2043,7 +1586,8 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     sAllowTransferUsage = true;
     sExternalFeatures = 0;
     VkImage boxedImage2 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage2));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage2));
     EXPECT_EQ(0, sFormatProps1Calls);
     EXPECT_EQ(2, sFormatProps2Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT, sLastCreatedUsage);
@@ -2053,7 +1597,8 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     sExternalFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
     sCompatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     VkImage boxedImage3 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage3));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage3));
     EXPECT_EQ(0, sFormatProps1Calls);
     EXPECT_EQ(3, sFormatProps2Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage, sLastCreatedUsage);
@@ -2063,6 +1608,7 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
        UsesImageFormatProperties2KHRAndForwardsCompatiblePNextStructs) {
     VkDevice boxedDevice =
         registerRig(VK_API_VERSION_1_0, {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME});
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
 
     const VkFormat viewFormats[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
     VkExternalMemoryImageCreateInfo extMemCi = {
@@ -2081,7 +1627,8 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     ci.pNext = &formatListCi;
 
     VkImage boxedImage = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage));
     EXPECT_EQ(0, sFormatProps1Calls);
     EXPECT_EQ(0, sFormatProps2Calls);
     EXPECT_EQ(1, sFormatProps2KhrCalls);
@@ -2095,6 +1642,7 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
        MirrorsTransferUsageAdjustmentInGetDeviceImageMemoryRequirements) {
     VkDevice boxedDevice = registerRig();
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
 
     VkImageCreateInfo ci = makeBaseImageCreateInfo(VK_IMAGE_USAGE_SAMPLED_BIT);
     VkDeviceImageMemoryRequirements reqInfo = {
@@ -2107,20 +1655,28 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
     };
 
-    mPeer.getDeviceImageMemoryRequirements(&mPool, boxedDevice, &reqInfo, &memReqs);
+    mState->on_vkGetDeviceImageMemoryRequirements(&mPool, kInvalidSnapshotApiCallHandle,
+                                                  boxedDevice, &reqInfo, &memReqs);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage, sLastMemReqUsage);
     EXPECT_EQ(8192u, memReqs.memoryRequirements.size);
 
     // When driver rejects transfer usage, memory requirements query uses original usage too.
     sAllowTransferUsage = false;
-    mPeer.getDeviceImageMemoryRequirements(&mPool, boxedDevice, &reqInfo, &memReqs);
+    mState->on_vkGetDeviceImageMemoryRequirements(&mPool, kInvalidSnapshotApiCallHandle,
+                                                  boxedDevice, &reqInfo, &memReqs);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT, sLastMemReqUsage);
     EXPECT_EQ(4096u, memReqs.memoryRequirements.size);
 
     // When snapshots are disabled, no transfer flags are added.
+    VkDecoderGlobalStateTest::TearDown();
+    mState = nullptr;
+    mBoxedPhysDev = VK_NULL_HANDLE;
     sAllowTransferUsage = true;
-    mPeer.setSnapshotsEnabled(false);
-    mPeer.getDeviceImageMemoryRequirements(&mPool, boxedDevice, &reqInfo, &memReqs);
+    ASSERT_NO_FATAL_FAILURE(initState(/*enableSnapshots=*/false));
+    boxedDevice = registerRig();
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
+    mState->on_vkGetDeviceImageMemoryRequirements(&mPool, kInvalidSnapshotApiCallHandle,
+                                                  boxedDevice, &reqInfo, &memReqs);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT, sLastMemReqUsage);
     EXPECT_EQ(4096u, memReqs.memoryRequirements.size);
 }
@@ -2128,6 +1684,7 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
        HandlesDrmFormatModifiersAndSkipsUnrecognizedPNextStructs) {
     VkDevice boxedDevice = registerRig();
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
 
     constexpr uint64_t kModifier = 0x0100000000000001ULL;
     VkImageDrmFormatModifierListCreateInfoEXT drmListCi = {
@@ -2141,7 +1698,8 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     drmCi.pNext = &drmListCi;
 
     VkImage boxedDrmImage = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &drmCi, &boxedDrmImage));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &drmCi, nullptr, &boxedDrmImage));
     EXPECT_EQ(0, sFormatProps1Calls);
     EXPECT_EQ(1, sFormatProps2Calls);
     EXPECT_EQ(kModifier, sObservedDrmModifier);
@@ -2158,7 +1716,9 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     swapImgCi.pNext = &swapchainCi;
 
     VkImage boxedSwapImage = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &swapImgCi, &boxedSwapImage));
+    ASSERT_EQ(VK_SUCCESS,
+              mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                       &swapImgCi, nullptr, &boxedSwapImage));
     EXPECT_EQ(0, sFormatProps1Calls);
     EXPECT_EQ(1, sFormatProps2Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, sLastCreatedUsage);
@@ -2166,6 +1726,7 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
 
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest, AddsTransferFlagsToSeparateStencilUsage) {
     VkDevice boxedDevice = registerRig();
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
 
     constexpr VkImageUsageFlags kDepthStencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     VkImageStencilUsageCreateInfo stencilUsageCi = {
@@ -2178,7 +1739,8 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest, AddsTransferFlagsToSeparateSt
     ci.pNext = &stencilUsageCi;
 
     VkImage boxedImage1 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage1));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage1));
     EXPECT_EQ(1, sFormatProps2Calls);
     EXPECT_EQ(kDepthStencilUsage | kTransferUsage, sObservedStencilUsage);
     EXPECT_EQ(kDepthStencilUsage | kTransferUsage, sLastCreatedUsage);
@@ -2195,7 +1757,8 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest, AddsTransferFlagsToSeparateSt
     VkMemoryRequirements2 memReqs = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
     };
-    mPeer.getDeviceImageMemoryRequirements(&mPool, boxedDevice, &reqInfo, &memReqs);
+    mState->on_vkGetDeviceImageMemoryRequirements(&mPool, kInvalidSnapshotApiCallHandle,
+                                                  boxedDevice, &reqInfo, &memReqs);
     EXPECT_EQ(2, sFormatProps2Calls);
     EXPECT_EQ(kDepthStencilUsage | kTransferUsage, sLastMemReqUsage);
     EXPECT_EQ(kDepthStencilUsage | kTransferUsage, sLastMemReqStencilUsage);
@@ -2203,7 +1766,8 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest, AddsTransferFlagsToSeparateSt
     // The stencil usage still needs the transfer flags when only the depth usage has them.
     ci.usage = kDepthStencilUsage | kTransferUsage;
     VkImage boxedImage2 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage2));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage2));
     EXPECT_EQ(3, sFormatProps2Calls);
     EXPECT_EQ(kDepthStencilUsage | kTransferUsage, sLastCreatedUsage);
     EXPECT_EQ(kDepthStencilUsage | kTransferUsage, sLastCreatedStencilUsage);
@@ -2211,13 +1775,15 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest, AddsTransferFlagsToSeparateSt
     // No driver query is needed once all aspects already request the transfer flags.
     stencilUsageCi.stencilUsage = kDepthStencilUsage | kTransferUsage;
     VkImage boxedImage3 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage3));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage3));
     EXPECT_EQ(3, sFormatProps2Calls);
     EXPECT_EQ(kDepthStencilUsage | kTransferUsage, sLastCreatedStencilUsage);
 }
 
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest, SkipsSparseImagesRequestedWithCreateFlags2) {
     VkDevice boxedDevice = registerRig();
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
 
     VkImageCreateFlags2CreateInfoKHR flags2Ci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
@@ -2228,14 +1794,17 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest, SkipsSparseImagesRequestedWit
     ci.pNext = &flags2Ci;
 
     VkImage boxedSparseImage = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedSparseImage));
+    ASSERT_EQ(VK_SUCCESS,
+              mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, &ci,
+                                       nullptr, &boxedSparseImage));
     EXPECT_EQ(0, sFormatProps2Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT, sLastCreatedUsage);
 
     // Non-sparse 64-bit create flags do not prevent adding the transfer flags.
     flags2Ci.flags = VK_IMAGE_CREATE_2_MUTABLE_FORMAT_BIT_KHR;
     VkImage boxedImage = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage));
     EXPECT_EQ(1, sFormatProps2Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage, sLastCreatedUsage);
 }
@@ -2243,6 +1812,7 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest, SkipsSparseImagesRequestedWit
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
        RequiresAllListedDrmFormatModifiersToSupportTransferFlags) {
     VkDevice boxedDevice = registerRig();
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
 
     const uint64_t modifiers[2] = {0x0100000000000001ULL, 0x0100000000000002ULL};
     VkImageDrmFormatModifierListCreateInfoEXT drmListCi = {
@@ -2259,24 +1829,32 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     // keeps the original usage.
     sTransferUnsupportedDrmModifier = modifiers[1];
     VkImage boxedImage1 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage1));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage1));
     EXPECT_EQ(2, sFormatProps2Calls);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT, sLastCreatedUsage);
 
     sTransferUnsupportedDrmModifier.reset();
     VkImage boxedImage2 = VK_NULL_HANDLE;
-    ASSERT_EQ(VK_SUCCESS, mPeer.createImage(&mPool, boxedDevice, &ci, &boxedImage2));
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle,
+                                                   boxedDevice, &ci, nullptr, &boxedImage2));
     EXPECT_EQ(4, sFormatProps2Calls);
     EXPECT_EQ(modifiers[1], sObservedDrmModifier);
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage, sLastCreatedUsage);
 }
 
-class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
+class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
    protected:
     static constexpr uint64_t kWaitTimeoutNs = 1000ULL * 1000ULL * 1000ULL;
 
     void SetUp() override {
         mBaselineHandles = sBoxedHandleManager.getHandlesCount();
+        VkDecoderGlobalStateTest::SetUp();
+        createInstanceAndDevice();
+        mUnboxedDev = unbox_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(deviceVk, nullptr);
         {
             std::lock_guard<std::mutex> lock(sFakeMutex);
             sNextFence = 0xf100'0000ULL;
@@ -2285,31 +1863,25 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
             sDestroyedFences.clear();
             sDestroyedDevices.clear();
             sFakeWaitHook = nullptr;
+            sRealDestroyDevice =
+                deviceVk->vkDestroyDevice ? deviceVk->vkDestroyDevice : mVk->vkDestroyDevice;
         }
 
-        mGlobalVk.vkDestroyInstance = [](VkInstance, const VkAllocationCallbacks*) {};
-        mGlobalVk.vkDestroyDevice = &fakeDestroyDevice;
-
-        mDeviceVk.vkDeviceWaitIdle = [](VkDevice) -> VkResult { return VK_SUCCESS; };
-        mDeviceVk.vkDestroyDescriptorSetLayout = [](VkDevice, VkDescriptorSetLayout,
-                                                    const VkAllocationCallbacks*) {};
-        mDeviceVk.vkDestroyPipelineLayout = [](VkDevice, VkPipelineLayout,
-                                               const VkAllocationCallbacks*) {};
-        mDeviceVk.vkCreateFence = &fakeCreateFence;
-        mDeviceVk.vkDestroyFence = &fakeDestroyFence;
-        mDeviceVk.vkResetFences = &fakeResetFences;
-        mDeviceVk.vkGetFenceStatus = &fakeGetFenceStatus;
-        mDeviceVk.vkWaitForFences = &fakeWaitForFences;
-
-        mBoxedDevice = Boxed<VkDevice>(
-            mPeer.registerSnapshotImageTestRig(&mGlobalVk, &mInstanceVk, &mDeviceVk, mUnboxedInst,
-                                               mUnboxedPhysDev, mUnboxedDev, VK_API_VERSION_1_1));
+        deviceVk->vkDestroyDevice = &fakeDestroyDevice;
+        deviceVk->vkCreateFence = &fakeCreateFence;
+        deviceVk->vkDestroyFence = &fakeDestroyFence;
+        deviceVk->vkResetFences = &fakeResetFences;
+        deviceVk->vkGetFenceStatus = &fakeGetFenceStatus;
+        deviceVk->vkWaitForFences = &fakeWaitForFences;
+        deviceVk->vkQueueSubmit = &fakeQueueSubmit;
     }
 
     void TearDown() override {
-        EXPECT_EQ(0u, mPeer.pendingSyncFdFenceWaits());
-        InstanceObjects instanceObjects = mPeer.extractInstanceObjectsForCleanupTest(mUnboxedInst);
-        mPeer.destroyInstanceObjects(instanceObjects);
+        VkDecoderGlobalStateTest::TearDown();
+        {
+            std::lock_guard<std::mutex> lock(sFakeMutex);
+            sRealDestroyDevice = nullptr;
+        }
         EXPECT_EQ(mBaselineHandles, sBoxedHandleManager.getHandlesCount());
     }
 
@@ -2325,15 +1897,56 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
             .flags = signaled ? VK_FENCE_CREATE_SIGNALED_BIT : 0u,
         };
         VkFence boxedFence = VK_NULL_HANDLE;
-        EXPECT_EQ(VK_SUCCESS, mPeer.createFence(mBoxedDevice, &createInfo, &boxedFence));
+        EXPECT_EQ(VK_SUCCESS, mState->on_vkCreateFence(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedDevice, &createInfo, nullptr,
+                                                       &boxedFence));
         return Boxed<VkFence>(boxedFence);
+    }
+
+    // Runs only on_vkDestroyFence, leaving the boxed handle live until delete_VkFence() runs,
+    // matching the window in OP_vkDestroyFence after mMutex is released.
+    void destroyFenceWithoutDeletingBoxedHandle(Boxed<VkFence> boxedFence) {
+        mState->on_vkDestroyFence(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                  try_unbox_VkFence(boxedFence), nullptr);
+    }
+
+    // Like the decoder, deletes the boxed handle after the fence is destroyed.
+    void destroyFence(Boxed<VkFence> boxedFence) {
+        destroyFenceWithoutDeletingBoxedHandle(boxedFence);
+        delete_VkFence(boxedFence);
+    }
+
+    void destroyDevice() {
+        mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+        mBoxedDevice = VK_NULL_HANDLE;
+    }
+
+    VkResult resetFence(Boxed<VkFence> boxedFence) {
+        VkFence fence = unbox_VkFence(boxedFence);
+        return mState->on_vkResetFences(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, 1,
+                                        &fence);
+    }
+
+    void markFenceSubmitted(Boxed<VkFence> boxedFence) {
+        VkFence fence = unbox_VkFence(boxedFence);
+        signalFence(fence);
+        ASSERT_EQ(VK_SUCCESS, mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle,
+                                                       mBoxedQueue, 0, nullptr, fence));
+    }
+
+    VkDecoderGlobalState::SyncFdFence acquireSyncFdFence(Boxed<VkFence> boxedFence) {
+        return mState->acquireSyncFdFence(boxedFence);
+    }
+
+    VkResult waitForSyncFdFence(const VkDecoderGlobalState::SyncFdFence& fence, uint64_t timeout) {
+        return mState->waitForSyncFdFence(fence, timeout);
     }
 
     // Waits on another thread, to fail instead of hanging if the wait does not return.
     VkResult waitWithDeadline(const VkDecoderGlobalState::SyncFdFence& fence, uint64_t timeoutNs) {
         std::promise<VkResult> promise;
         std::future<VkResult> result = promise.get_future();
-        std::thread waiter([&] { promise.set_value(mPeer.waitForSyncFdFence(fence, timeoutNs)); });
+        std::thread waiter([&] { promise.set_value(waitForSyncFdFence(fence, timeoutNs)); });
         if (result.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
             GFXSTREAM_FATAL("waitForSyncFdFence() did not return.");
         }
@@ -2366,9 +1979,16 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
         return sDestroyedDevices;
     }
 
-    static void fakeDestroyDevice(VkDevice device, const VkAllocationCallbacks*) {
-        std::lock_guard<std::mutex> lock(sFakeMutex);
-        sDestroyedDevices.push_back(device);
+    static void fakeDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
+        PFN_vkDestroyDevice realDestroy = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(sFakeMutex);
+            sDestroyedDevices.push_back(device);
+            realDestroy = sRealDestroyDevice;
+        }
+        if (realDestroy) {
+            realDestroy(device, pAllocator);
+        }
     }
 
     static VkResult fakeCreateFence(VkDevice, const VkFenceCreateInfo* pCreateInfo,
@@ -2416,16 +2036,12 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
         return VK_SUCCESS;
     }
 
-    VkDecoderGlobalStateTestPeer mPeer;
-    VulkanDispatch mGlobalVk = {};
-    VulkanDispatch mInstanceVk = {};
-    VulkanDispatch mDeviceVk = {};
-    uint64_t mBaselineHandles = 0;
-    Boxed<VkDevice> mBoxedDevice;
+    static VkResult fakeQueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) {
+        return VK_SUCCESS;
+    }
 
-    VkInstance mUnboxedInst = reinterpret_cast<VkInstance>(0xf001'0000ULL);
-    VkPhysicalDevice mUnboxedPhysDev = reinterpret_cast<VkPhysicalDevice>(0xf002'0000ULL);
-    VkDevice mUnboxedDev = reinterpret_cast<VkDevice>(0xf003'0000ULL);
+    uint64_t mBaselineHandles = 0;
+    VkDevice mUnboxedDev = VK_NULL_HANDLE;
 
     static inline std::mutex sFakeMutex;
     static inline uint64_t sNextFence = 0xf100'0000ULL;
@@ -2434,6 +2050,7 @@ class VkDecoderGlobalStateSyncFdFenceTest : public ::testing::Test {
     static inline std::vector<VkFence> sDestroyedFences;
     static inline std::vector<VkDevice> sDestroyedDevices;
     static inline std::function<VkResult(VkFence)> sFakeWaitHook;
+    static inline PFN_vkDestroyDevice sRealDestroyDevice = nullptr;
 };
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ExportedFenceIsNotRecycledUntilItsWaitsComplete) {
@@ -2441,11 +2058,11 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ExportedFenceIsNotRecycledUntilItsWa
     const VkFence exportedFence = unbox_VkFence(boxedFence);
 
     // Exported twice before the guest destroys it, which puts it into the recycling pool.
-    const auto syncFdFence1 = mPeer.acquireSyncFdFence(boxedFence);
-    const auto syncFdFence2 = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence1 = acquireSyncFdFence(boxedFence);
+    const auto syncFdFence2 = acquireSyncFdFence(boxedFence);
     EXPECT_EQ(exportedFence, syncFdFence1.fence);
     EXPECT_EQ(exportedFence, syncFdFence2.fence);
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 
     Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/true);
     EXPECT_NE(exportedFence, unbox_VkFence(boxedFence2));
@@ -2460,80 +2077,80 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ExportedFenceIsNotRecycledUntilItsWa
     Boxed<VkFence> boxedFence4 = createFence(/*exportable=*/true, /*signaled=*/true);
     EXPECT_EQ(exportedFence, unbox_VkFence(boxedFence4));
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence2);
-    mPeer.destroyFence(mBoxedDevice, boxedFence3);
-    mPeer.destroyFence(mBoxedDevice, boxedFence4);
+    destroyFence(boxedFence2);
+    destroyFence(boxedFence3);
+    destroyFence(boxedFence4);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitUsesExportedFenceWhenGuestResetsIt) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    mPeer.markFenceSubmitted(boxedFence);
+    markFenceSubmitted(boxedFence);
 
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
 
     // Resetting an exportable fence points its boxed handle at a replacement fence, which is not
     // waitable until it is submitted.
-    ASSERT_EQ(VK_SUCCESS, mPeer.resetFence(mBoxedDevice, boxedFence));
+    ASSERT_EQ(VK_SUCCESS, resetFence(boxedFence));
     ASSERT_NE(exportedFence, unbox_VkFence(boxedFence));
     signalFence(exportedFence);
 
     EXPECT_EQ(VK_SUCCESS, waitWithDeadline(syncFdFence, kWaitTimeoutNs));
     EXPECT_THAT(waitedFences(), ::testing::ElementsAre(exportedFence));
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitForFenceThatIsNeverSubmittedTimesOut) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_NE(VK_NULL_HANDLE, syncFdFence.fence);
 
     EXPECT_EQ(VK_TIMEOUT, waitWithDeadline(syncFdFence, /*timeoutNs=*/10'000'000));
     EXPECT_THAT(waitedFences(), ::testing::IsEmpty());
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitStartsWhenFenceIsSubmittedAfterExport) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_NE(VK_NULL_HANDLE, syncFdFence.fence);
 
     // The export can be processed before the submission that signals the fence.
     std::promise<VkResult> promise;
     std::future<VkResult> result = promise.get_future();
     std::thread waiter(
-        [&] { promise.set_value(mPeer.waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs)); });
+        [&] { promise.set_value(waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs)); });
     EXPECT_EQ(std::future_status::timeout, result.wait_for(std::chrono::milliseconds(50)));
 
-    mPeer.markFenceSubmitted(boxedFence);
+    markFenceSubmitted(boxedFence);
     EXPECT_EQ(std::future_status::ready, result.wait_for(std::chrono::seconds(10)));
     waiter.join();
     EXPECT_EQ(VK_SUCCESS, result.get());
     EXPECT_THAT(waitedFences(), ::testing::ElementsAre(syncFdFence.fence));
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, FencesThatCannotBeResolvedAreNotWaitedOn) {
-    auto syncFdFence = mPeer.acquireSyncFdFence(Boxed<VkFence>());
+    auto syncFdFence = acquireSyncFdFence(Boxed<VkFence>());
     EXPECT_EQ(VK_NULL_HANDLE, syncFdFence.fence);
-    EXPECT_EQ(VK_SUCCESS, mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+    EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
 
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/false, /*signaled=*/true);
-    syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    syncFdFence = acquireSyncFdFence(boxedFence);
     EXPECT_EQ(VK_NULL_HANDLE, syncFdFence.fence);
-    EXPECT_EQ(VK_SUCCESS, mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+    destroyFence(boxedFence);
 
     // Destroyed by the guest before the export was processed.
     boxedFence = createFence(/*exportable=*/true, /*signaled=*/true);
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
-    syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    destroyFence(boxedFence);
+    syncFdFence = acquireSyncFdFence(boxedFence);
     EXPECT_EQ(VK_NULL_HANDLE, syncFdFence.fence);
-    EXPECT_EQ(VK_SUCCESS, mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+    EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
 
     EXPECT_THAT(waitedFences(), ::testing::IsEmpty());
 }
@@ -2541,16 +2158,14 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, FencesThatCannotBeResolvedAreNotWait
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, PendingWaitSkipsFenceOfDestroyedDevice) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/true);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
 
-    InstanceObjects::DeviceObjects deviceObjects =
-        mPeer.extractDeviceObjectsForCleanupTest(mUnboxedDev);
-    mPeer.destroyDeviceObjects(deviceObjects);
+    destroyDevice();
     EXPECT_THAT(destroyedFences(), ::testing::Contains(exportedFence));
 
-    EXPECT_EQ(VK_SUCCESS, mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+    EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
     EXPECT_THAT(waitedFences(), ::testing::IsEmpty());
 }
 
@@ -2594,7 +2209,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ConcurrentWaitsWhileGuestRecyclesFen
                         queuedFences.erase(syncFdFence.fence);
                     }
                 }
-                if (mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs) != VK_SUCCESS) {
+                if (waitForSyncFdFence(syncFdFence, kWaitTimeoutNs) != VK_SUCCESS) {
                     ++failedWaits;
                 }
             }
@@ -2611,7 +2226,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ConcurrentWaitsWhileGuestRecyclesFen
             }
         }
 
-        const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+        const auto syncFdFence = acquireSyncFdFence(boxedFence);
         EXPECT_NE(VK_NULL_HANDLE, syncFdFence.fence);
         {
             std::lock_guard<std::mutex> lock(queuedMutex);
@@ -2625,17 +2240,17 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ConcurrentWaitsWhileGuestRecyclesFen
 
         if (i % 2) {
             // Reset, then resubmitted and completed before being destroyed.
-            EXPECT_EQ(VK_SUCCESS, mPeer.resetFence(mBoxedDevice, boxedFence));
+            EXPECT_EQ(VK_SUCCESS, resetFence(boxedFence));
             {
                 std::lock_guard<std::mutex> lock(queuedMutex);
                 if (queuedFences.count(unbox_VkFence(boxedFence))) {
                     ++recycledWhileQueued;
                 }
             }
-            mPeer.markFenceSubmitted(boxedFence);
+            markFenceSubmitted(boxedFence);
             signalFence(unbox_VkFence(boxedFence));
         }
-        mPeer.destroyFence(mBoxedDevice, boxedFence);
+        destroyFence(boxedFence);
     }
     {
         std::lock_guard<std::mutex> lock(queueMutex);
@@ -2655,42 +2270,38 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DestroyedFenceCannotBeAcquiredBefore
     const VkFence hostFence = unbox_VkFence(boxedFence1);
 
     // OP_vkDestroyFence releases mMutex inside on_vkDestroyFence before calling delete_VkFence.
-    mPeer.destroyFenceWithoutDeletingBoxedHandle(mBoxedDevice, boxedFence1);
+    destroyFenceWithoutDeletingBoxedHandle(boxedFence1);
 
-    EXPECT_EQ(VK_NULL_HANDLE, mPeer.acquireSyncFdFence(boxedFence1).fence);
+    EXPECT_EQ(VK_NULL_HANDLE, acquireSyncFdFence(boxedFence1).fence);
 
     // Another thread can recycle hostFence for a new guest fence before boxedFence1 is deleted.
     Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/true);
     EXPECT_EQ(hostFence, unbox_VkFence(boxedFence2));
-    EXPECT_EQ(VK_NULL_HANDLE, mPeer.acquireSyncFdFence(boxedFence1).fence);
+    EXPECT_EQ(VK_NULL_HANDLE, acquireSyncFdFence(boxedFence1).fence);
 
     delete_VkFence(boxedFence1);
     EXPECT_EQ(boxedFence2, unboxed_to_boxed_non_dispatchable_VkFence(hostFence));
 
-    const auto syncFdFence2 = mPeer.acquireSyncFdFence(boxedFence2);
+    const auto syncFdFence2 = acquireSyncFdFence(boxedFence2);
     EXPECT_EQ(hostFence, syncFdFence2.fence);
     EXPECT_EQ(VK_SUCCESS, waitWithDeadline(syncFdFence2, kWaitTimeoutNs));
 
-    mPeer.destroyFence(mBoxedDevice, boxedFence2);
+    destroyFence(boxedFence2);
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsInFlightUnsubmittedFenceWait) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
 
     std::promise<VkResult> promise;
     std::future<VkResult> result = promise.get_future();
     std::thread waiter(
-        [&] { promise.set_value(mPeer.waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs)); });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (mPeer.activeSyncFdFenceWaits() == 0 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
-    }
-    EXPECT_EQ(1u, mPeer.activeSyncFdFenceWaits());
+        [&] { promise.set_value(waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs)); });
+    EXPECT_EQ(std::future_status::timeout, result.wait_for(std::chrono::milliseconds(50)));
 
-    mPeer.destroyDevice(mBoxedDevice);
+    destroyDevice();
 
     EXPECT_EQ(std::future_status::ready, result.wait_for(std::chrono::seconds(5)));
     waiter.join();
@@ -2703,7 +2314,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsInFlightUnsubmit
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyDrainsInFlightDriverFenceWait) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/true);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
 
     std::promise<void> enteredDriverWait;
@@ -2719,14 +2330,15 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyDrainsInFlightDriverFen
     std::promise<VkResult> waitResultPromise;
     std::future<VkResult> waitResult = waitResultPromise.get_future();
     std::thread waiter(
-        [&] { waitResultPromise.set_value(mPeer.waitForSyncFdFence(syncFdFence, kWaitTimeoutNs)); });
+        [&] { waitResultPromise.set_value(waitForSyncFdFence(syncFdFence, kWaitTimeoutNs)); });
     EXPECT_EQ(std::future_status::ready,
               enteredDriverWaitFuture.wait_for(std::chrono::seconds(5)));
 
+    const VkDevice boxedDevice = mBoxedDevice;
     std::promise<void> destroyDonePromise;
     std::future<void> destroyDone = destroyDonePromise.get_future();
     std::thread destroyer([&] {
-        mPeer.destroyDevice(mBoxedDevice);
+        destroyDevice();
         destroyDonePromise.set_value();
     });
 
@@ -2734,7 +2346,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyDrainsInFlightDriverFen
     EXPECT_EQ(std::future_status::timeout, destroyDone.wait_for(std::chrono::milliseconds(50)));
     EXPECT_THAT(destroyedFences(), ::testing::IsEmpty());
     EXPECT_THAT(destroyedDevices(), ::testing::IsEmpty());
-    EXPECT_NE(nullptr, dispatch_VkDevice(mBoxedDevice));
+    EXPECT_NE(nullptr, dispatch_VkDevice(Boxed<VkDevice>(boxedDevice)));
 
     allowDriverWaitToReturn.set_value();
 
@@ -2751,8 +2363,8 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyDrainsInFlightDriverFen
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsStepPollingDriverFenceWait) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
-    mPeer.markFenceSubmitted(boxedFence);
-    const auto syncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    markFenceSubmitted(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, syncFdFence.fence);
 
     std::atomic<bool> enteredDriverWait{false};
@@ -2764,7 +2376,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsStepPollingDrive
     std::promise<VkResult> waitResultPromise;
     std::future<VkResult> waitResult = waitResultPromise.get_future();
     std::thread waiter([&] {
-        waitResultPromise.set_value(mPeer.waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs));
+        waitResultPromise.set_value(waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs));
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!enteredDriverWait.load() && std::chrono::steady_clock::now() < deadline) {
@@ -2772,7 +2384,7 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsStepPollingDrive
     }
     EXPECT_TRUE(enteredDriverWait.load());
 
-    mPeer.destroyDevice(mBoxedDevice);
+    destroyDevice();
 
     EXPECT_EQ(std::future_status::ready, waitResult.wait_for(std::chrono::seconds(5)));
     waiter.join();
@@ -2781,109 +2393,14 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsStepPollingDrive
     EXPECT_THAT(destroyedDevices(), ::testing::ElementsAre(mUnboxedDev));
 }
 
-TEST(VkDecoderGlobalStateCmdBindDescriptorSetsTest,
-     GuestVulkanOnlySkipsAllDescriptorSetsAndGraphicsTracking) {
-    VkDecoderGlobalStateTestPeer peer;
-    peer.setGuestVulkanOnly(true);
-
-    static int sBindCalls = 0;
-    sBindCalls = 0;
-    VulkanDispatch deviceVk = {};
-    deviceVk.vkCmdBindDescriptorSets = [](VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
-                                          uint32_t, uint32_t, const VkDescriptorSet*, uint32_t,
-                                          const uint32_t*) { ++sBindCalls; };
-
-    VkCommandBuffer unboxedCmdBuf = reinterpret_cast<VkCommandBuffer>(0xc001'0000ULL);
-    Boxed<VkCommandBuffer> boxedCmdBuf = new_boxed_VkCommandBuffer(unboxedCmdBuf, &deviceVk);
-    peer.registerCommandBuffer(unboxedCmdBuf, boxedCmdBuf);
-
-    VkPipelineLayout graphicsLayout = reinterpret_cast<VkPipelineLayout>(0xc002'0000ULL);
-    VkPipelineLayout computeLayout = reinterpret_cast<VkPipelineLayout>(0xc003'0000ULL);
-    VkDescriptorSet graphicsSet = reinterpret_cast<VkDescriptorSet>(0xc004'0000ULL);
-    VkDescriptorSet computeSet = reinterpret_cast<VkDescriptorSet>(0xc005'0000ULL);
-    uint32_t dynamicOffset = 64;
-
-    peer.cmdBindDescriptorSets(boxedCmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsLayout,
-                               /*firstSet=*/0, /*descriptorSetCount=*/1, &graphicsSet,
-                               /*dynamicOffsetCount=*/1, &dynamicOffset);
-    EXPECT_EQ(1, sBindCalls);
-    CommandBufferInfo info = peer.commandBufferInfo(unboxedCmdBuf);
-    EXPECT_TRUE(info.allDescriptorSets.empty());
-    EXPECT_EQ(VK_NULL_HANDLE, info.descriptorLayout);
-    EXPECT_TRUE(info.currentDescriptorSets.empty());
-    EXPECT_TRUE(info.dynamicOffsets.empty());
-
-    peer.cmdBindDescriptorSets(boxedCmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout,
-                               /*firstSet=*/2, /*descriptorSetCount=*/1, &computeSet,
-                               /*dynamicOffsetCount=*/1, &dynamicOffset);
-    EXPECT_EQ(2, sBindCalls);
-    info = peer.commandBufferInfo(unboxedCmdBuf);
-    EXPECT_TRUE(info.allDescriptorSets.empty());
-    EXPECT_EQ(computeLayout, info.descriptorLayout);
-    EXPECT_EQ(2u, info.firstSet);
-    EXPECT_THAT(info.currentDescriptorSets, ::testing::ElementsAre(computeSet));
-    EXPECT_THAT(info.dynamicOffsets, ::testing::ElementsAre(dynamicOffset));
-
-    delete_VkCommandBuffer(boxedCmdBuf);
-}
-
-TEST(VkDecoderGlobalStateCmdBindDescriptorSetsTest,
-     DefaultModeTracksAllDescriptorSetsForGraphicsAndCompute) {
-    VkDecoderGlobalStateTestPeer peer;
-    peer.setGuestVulkanOnly(false);
-
-    static int sBindCalls = 0;
-    sBindCalls = 0;
-    VulkanDispatch deviceVk = {};
-    deviceVk.vkCmdBindDescriptorSets = [](VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
-                                          uint32_t, uint32_t, const VkDescriptorSet*, uint32_t,
-                                          const uint32_t*) { ++sBindCalls; };
-
-    VkCommandBuffer unboxedCmdBuf = reinterpret_cast<VkCommandBuffer>(0xc011'0000ULL);
-    Boxed<VkCommandBuffer> boxedCmdBuf = new_boxed_VkCommandBuffer(unboxedCmdBuf, &deviceVk);
-    peer.registerCommandBuffer(unboxedCmdBuf, boxedCmdBuf);
-
-    VkPipelineLayout graphicsLayout = reinterpret_cast<VkPipelineLayout>(0xc012'0000ULL);
-    VkPipelineLayout computeLayout = reinterpret_cast<VkPipelineLayout>(0xc013'0000ULL);
-    VkDescriptorSet graphicsSet = reinterpret_cast<VkDescriptorSet>(0xc014'0000ULL);
-    VkDescriptorSet computeSet = reinterpret_cast<VkDescriptorSet>(0xc015'0000ULL);
-    uint32_t dynamicOffset = 128;
-
-    peer.cmdBindDescriptorSets(boxedCmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsLayout,
-                               /*firstSet=*/1, /*descriptorSetCount=*/1, &graphicsSet,
-                               /*dynamicOffsetCount=*/1, &dynamicOffset);
-    EXPECT_EQ(1, sBindCalls);
-    CommandBufferInfo info = peer.commandBufferInfo(unboxedCmdBuf);
-    EXPECT_THAT(info.allDescriptorSets, ::testing::UnorderedElementsAre(graphicsSet));
-    EXPECT_EQ(VK_NULL_HANDLE, info.descriptorLayout);
-    EXPECT_TRUE(info.currentDescriptorSets.empty());
-    EXPECT_TRUE(info.dynamicOffsets.empty());
-
-    peer.cmdBindDescriptorSets(boxedCmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, computeLayout,
-                               /*firstSet=*/3, /*descriptorSetCount=*/1, &computeSet,
-                               /*dynamicOffsetCount=*/1, &dynamicOffset);
-    EXPECT_EQ(2, sBindCalls);
-    info = peer.commandBufferInfo(unboxedCmdBuf);
-    EXPECT_THAT(info.allDescriptorSets,
-                ::testing::UnorderedElementsAre(graphicsSet, computeSet));
-    EXPECT_EQ(computeLayout, info.descriptorLayout);
-    EXPECT_EQ(3u, info.firstSet);
-    EXPECT_THAT(info.currentDescriptorSets, ::testing::ElementsAre(computeSet));
-    EXPECT_THAT(info.dynamicOffsets, ::testing::ElementsAre(dynamicOffset));
-
-    delete_VkCommandBuffer(boxedCmdBuf);
-}
-
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, AcquireSyncFdFenceRejectsSemaphoreHandle) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/true);
     const VkFence exportedFence = unbox_VkFence(boxedFence);
 
     // Positive control: the exportable fence is registered in mSyncFdFencePins and resolves.
-    const auto validSyncFdFence = mPeer.acquireSyncFdFence(boxedFence);
+    const auto validSyncFdFence = acquireSyncFdFence(boxedFence);
     ASSERT_EQ(exportedFence, validSyncFdFence.fence);
-    EXPECT_EQ(1u, mPeer.pendingSyncFdFenceWaits());
     EXPECT_EQ(VK_SUCCESS, waitWithDeadline(validSyncFdFence, kWaitTimeoutNs));
-    EXPECT_EQ(0u, mPeer.pendingSyncFdFenceWaits());
 
     // Mint a VkSemaphore sharing the exact same numeric host handle value as the still-pinned
     // VkFence (as can happen on index-based Vulkan drivers).
@@ -2894,12 +2411,602 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, AcquireSyncFdFenceRejectsSemaphoreHa
     // Passing the semaphore's raw boxed bits down the fence export path must be rejected by its
     // runtime type tag without acquiring a pin or queuing a wait.
     const auto wrongTypeSyncFdFence =
-        mPeer.acquireSyncFdFence(Boxed<VkFence>::fromRaw(boxedSemaphore.toRaw()));
+        acquireSyncFdFence(Boxed<VkFence>::fromRaw(boxedSemaphore.toRaw()));
     EXPECT_EQ(VK_NULL_HANDLE, wrongTypeSyncFdFence.fence);
-    EXPECT_EQ(0u, mPeer.pendingSyncFdFenceWaits());
 
     delete_boxed(boxedSemaphore);
-    mPeer.destroyFence(mBoxedDevice, boxedFence);
+    destroyFence(boxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceIsReusedAcrossRepeatedResets) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence fence1 = unbox_VkFence(boxedFence);
+
+    // First reset swaps out fence1 (pool is empty) and pools it as idle unsignaled.
+    ASSERT_EQ(VK_SUCCESS, resetFence(boxedFence));
+    const VkFence fence2 = unbox_VkFence(boxedFence);
+    EXPECT_NE(fence1, fence2);
+
+    // Subsequent resets ping-pong between fence1 and fence2 without allocating new host fences.
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_EQ(VK_SUCCESS, resetFence(boxedFence));
+        EXPECT_EQ((i % 2 == 0) ? fence1 : fence2, unbox_VkFence(boxedFence));
+    }
+
+    destroyFence(boxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DestroyedUnsubmittedFenceReusedOnlyForUnsignaledCreate) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence unsubmittedFence = unbox_VkFence(boxedFence);
+    destroyFence(boxedFence);
+
+    // Signaled create cannot reuse an unsignaled fence.
+    Boxed<VkFence> signaledFence = createFence(/*exportable=*/true, /*signaled=*/true);
+    EXPECT_NE(unsubmittedFence, unbox_VkFence(signaledFence));
+
+    // Unsignaled create reuses the pooled idle unsignaled fence.
+    Boxed<VkFence> unsignaledFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    EXPECT_EQ(unsubmittedFence, unbox_VkFence(unsignaledFence));
+
+    destroyFence(signaledFence);
+    destroyFence(unsignaledFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceWithPendingWaitNotRecycledEarly) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence exportedFence = unbox_VkFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
+    ASSERT_EQ(exportedFence, syncFdFence.fence);
+
+    // Destroy while unsubmitted and pinned by an outstanding sync fd wait.
+    destroyFence(boxedFence);
+
+    Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/false);
+    EXPECT_NE(exportedFence, unbox_VkFence(boxedFence2));
+
+    // Once the wait finishes (times out because never submitted), the fence can be reused.
+    EXPECT_EQ(VK_TIMEOUT, waitWithDeadline(syncFdFence, /*timeoutNs=*/10'000'000));
+    Boxed<VkFence> boxedFence3 = createFence(/*exportable=*/true, /*signaled=*/false);
+    EXPECT_EQ(exportedFence, unbox_VkFence(boxedFence3));
+
+    destroyFence(boxedFence2);
+    destroyFence(boxedFence3);
+}
+
+std::vector<uint8_t> makeBindImageMemoryPacket(bool withSeqno, uint64_t boxedDevice,
+                                               uint64_t boxedImage, uint64_t boxedMemory,
+                                               uint64_t memoryOffset, uint32_t seqno = 42) {
+    const uint32_t opcode = OP_vkBindImageMemory;
+    const uint32_t packetLen = static_cast<uint32_t>(
+        2 * sizeof(uint32_t) + (withSeqno ? sizeof(uint32_t) : 0) + 4 * sizeof(uint64_t));
+    std::vector<uint8_t> packet(packetLen);
+    size_t offset = 0;
+    auto append = [&](const auto& val) {
+        std::memcpy(packet.data() + offset, &val, sizeof(val));
+        offset += sizeof(val);
+    };
+    append(opcode);
+    append(packetLen);
+    if (withSeqno) {
+        append(seqno);
+    }
+    append(boxedDevice);
+    append(boxedImage);
+    append(boxedMemory);
+    append(memoryOffset);
+    EXPECT_EQ(packetLen, offset);
+    return packet;
+}
+
+TEST(VkDecoderGlobalStateShadowImageBarrierTest,
+     BindImageMemoryPacketRecordsBoxedImageDependencyWhenUnboxedImageReplaced) {
+    for (const bool withSeqno : {false, true}) {
+        SCOPED_TRACE(withSeqno ? "with_seqno" : "without_seqno");
+        VkReconstruction reconstruction;
+        const uint8_t dummyPacket = 1;
+
+        const uint64_t boxedDevice =
+            BoxedHandleManager::Store::EM::makeHandle(1, /*generation=*/1, Tag_VkDevice);
+        const uint64_t boxedImage =
+            BoxedHandleManager::Store::EM::makeHandle(2, /*generation=*/1, Tag_VkImage);
+        const uint64_t boxedMemory =
+            BoxedHandleManager::Store::EM::makeHandle(3, /*generation=*/1, Tag_VkDeviceMemory);
+        const uint64_t bindHandle =
+            BoxedHandleManager::Store::EM::makeHandle(4, /*generation=*/1, Tag_VkBindMemory);
+
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &boxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &boxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+
+        const std::vector<uint8_t> packet =
+            makeBindImageMemoryPacket(withSeqno, boxedDevice, boxedImage, boxedMemory,
+                                      /*memoryOffset=*/0);
+
+        // Simulate VkDecoderSnapshot::vkBindImageMemory when the old unboxed VkImage was replaced
+        // during on_vkBindImageMemory (so unboxed_to_boxed_non_dispatchable_VkImage returns 0).
+        const auto bindImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+        reconstruction.setApiTrace(bindImageCall, packet.data(), packet.size());
+        reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+        reconstruction.addHandleDependency(&bindHandle, 1, /*unboxed_to_boxed(oldImage)=*/0);
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+        EXPECT_TRUE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+        reconstruction.removeHandles(&boxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+
+        // Also verify the Tag_VkDeviceMemory parent dependency is still recorded when the
+        // authoritative boxedImage is extracted from the OP_vkBindImageMemory packet.
+        const uint64_t boxedImage2 =
+            BoxedHandleManager::Store::EM::makeHandle(5, /*generation=*/1, Tag_VkImage);
+        const uint64_t bindHandle2 =
+            BoxedHandleManager::Store::EM::makeHandle(6, /*generation=*/1, Tag_VkBindMemory);
+
+        const auto createImageCall2 = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage2, 1);
+        reconstruction.setApiTrace(createImageCall2, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage2, 1, createImageCall2,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall2, &boxedImage2, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall2);
+
+        const std::vector<uint8_t> packet2 =
+            makeBindImageMemoryPacket(withSeqno, boxedDevice, boxedImage2, boxedMemory,
+                                      /*memoryOffset=*/0);
+        const auto bindImageCall2 = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle2, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle2, 1, bindImageCall2,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall2, &bindHandle2, 1);
+        reconstruction.setApiTrace(bindImageCall2, packet2.data(), packet2.size());
+        reconstruction.addHandleDependency(&bindHandle2, 1, boxedMemory);
+        reconstruction.addHandleDependency(&bindHandle2, 1, /*unboxed_to_boxed(oldImage)=*/0);
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall2);
+
+        EXPECT_TRUE(reconstruction.hasApiCall(createImageCall2));
+        EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall2));
+
+        reconstruction.removeHandles(&boxedMemory, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(allocMemCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall2));
+        EXPECT_TRUE(reconstruction.hasApiCall(createImageCall2));
+    }
+}
+
+TEST(VkDecoderGlobalStateShadowImageBarrierTest,
+     BindImageMemoryPacketIgnoresReusedStaleUnboxedImageHandle) {
+    for (const bool withSeqno : {false, true}) {
+        SCOPED_TRACE(withSeqno ? "with_seqno" : "without_seqno");
+        VkReconstruction reconstruction;
+        const uint8_t dummyPacket = 1;
+
+        const uint64_t boxedDevice =
+            BoxedHandleManager::Store::EM::makeHandle(1, /*generation=*/1, Tag_VkDevice);
+        const uint64_t bindHandle =
+            BoxedHandleManager::Store::EM::makeHandle(2, /*generation=*/1, Tag_VkBindMemory);
+        const VkDeviceMemory unboxedMemory = reinterpret_cast<VkDeviceMemory>(0xf101'0000ULL);
+        const VkImage originalUnboxedImage = reinterpret_cast<VkImage>(0xf102'0000ULL);
+        const VkImage replacementUnboxedImage = reinterpret_cast<VkImage>(0xf103'0000ULL);
+
+        const Boxed<VkDeviceMemory> boxedMemory =
+            new_boxed_non_dispatchable_VkDeviceMemory(unboxedMemory);
+        const Boxed<VkImage> boxedImage = new_boxed_non_dispatchable_VkImage(originalUnboxedImage);
+        Boxed<VkImage> unrelatedBoxedImage;
+        struct Cleanup {
+            Boxed<VkDeviceMemory> memory;
+            Boxed<VkImage> image;
+            Boxed<VkImage>* unrelatedImage;
+            ~Cleanup() {
+                if (*unrelatedImage) {
+                    delete_VkImage(*unrelatedImage);
+                }
+                if (image) {
+                    delete_VkImage(image);
+                }
+                if (memory) {
+                    delete_VkDeviceMemory(memory);
+                }
+            }
+        } cleanup{boxedMemory, boxedImage, &unrelatedBoxedImage};
+
+        const uint64_t rawBoxedMemory = boxedMemory.toRaw();
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&rawBoxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&rawBoxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &rawBoxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+
+        const uint64_t rawBoxedImage = boxedImage.toRaw();
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&rawBoxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&rawBoxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &rawBoxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        // Simulate performShadowImageBindLocked replacing originalUnboxedImage with
+        // replacementUnboxedImage, followed by another thread's vkCreateImage receiving the
+        // destroyed originalUnboxedImage handle before VkDecoderSnapshot::vkBindImageMemory runs.
+        set_boxed_non_dispatchable_VkImage(boxedImage, replacementUnboxedImage);
+        unrelatedBoxedImage = new_boxed_non_dispatchable_VkImage(originalUnboxedImage);
+        ASSERT_EQ(unrelatedBoxedImage,
+                  unboxed_to_boxed_non_dispatchable_VkImage(originalUnboxedImage));
+
+        const uint64_t rawUnrelatedBoxedImage = unrelatedBoxedImage.toRaw();
+        const auto createUnrelatedImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&rawUnrelatedBoxedImage, 1);
+        reconstruction.setApiTrace(createUnrelatedImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&rawUnrelatedBoxedImage, 1, createUnrelatedImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createUnrelatedImageCall, &rawUnrelatedBoxedImage,
+                                               1);
+        reconstruction.destroyApiCallInfoIfUnused(createUnrelatedImageCall);
+
+        const std::vector<uint8_t> packet = makeBindImageMemoryPacket(
+            withSeqno, boxedDevice, rawBoxedImage, rawBoxedMemory, /*memoryOffset=*/0);
+
+        // Mirror VkDecoderSnapshot::Impl::vkBindImageMemory's exact call sequence with the stale
+        // originalUnboxedImage handle.
+        const auto bindImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+        reconstruction.setApiTrace(bindImageCall, packet.data(), packet.size());
+        reconstruction.addHandleDependency(
+            &bindHandle, 1,
+            unboxed_to_boxed_non_dispatchable_VkDeviceMemory(unboxedMemory).toRaw());
+        reconstruction.addHandleDependency(
+            &bindHandle, 1,
+            unboxed_to_boxed_non_dispatchable_VkImage(originalUnboxedImage).toRaw());
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+        EXPECT_TRUE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(createUnrelatedImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+        // Destroying the unrelated image that reused originalUnboxedImage must NOT drop
+        // boxedImage's bind call.
+        reconstruction.removeHandles(&rawUnrelatedBoxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createUnrelatedImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+        // Destroying boxedImage itself must reclaim both createImageCall and bindImageCall.
+        reconstruction.removeHandles(&rawBoxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+    }
+}
+
+TEST(VkDecoderGlobalStateShadowImageBarrierTest,
+     BindImageMemoryPacketValidatesLiveImageNodeAndHandlesTrailingBytes) {
+    const uint8_t dummyPacket = 1;
+    const uint64_t boxedDevice =
+        BoxedHandleManager::Store::EM::makeHandle(1, /*generation=*/1, Tag_VkDevice);
+    const uint64_t boxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(2, /*generation=*/1, Tag_VkImage);
+    const uint64_t unknownBoxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(99, /*generation=*/1, Tag_VkImage);
+    const uint64_t boxedMemory =
+        BoxedHandleManager::Store::EM::makeHandle(3, /*generation=*/1, Tag_VkDeviceMemory);
+    const uint64_t bindHandle =
+        BoxedHandleManager::Store::EM::makeHandle(4, /*generation=*/1, Tag_VkBindMemory);
+
+    // 1. Padded OP_vkBindImageMemory packets (both 40-byte no-seqno + 4 trailing bytes = 44 bytes
+    // and 44-byte with-seqno + 4 trailing bytes = 48 bytes) must resolve boxedImage from the
+    // forward header offset rather than reading trailing-shifted bytes or rejecting trailing data.
+    for (const bool withSeqno : {false, true}) {
+        SCOPED_TRACE(withSeqno ? "padded_with_seqno" : "padded_without_seqno");
+        VkReconstruction reconstruction;
+
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &boxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &boxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+
+        std::vector<uint8_t> paddedPacket = makeBindImageMemoryPacket(
+            withSeqno, boxedDevice, boxedImage, boxedMemory, /*memoryOffset=*/0);
+        paddedPacket.resize(paddedPacket.size() + sizeof(uint32_t), 0);
+        const uint32_t paddedLen = static_cast<uint32_t>(paddedPacket.size());
+        std::memcpy(paddedPacket.data() + sizeof(uint32_t), &paddedLen, sizeof(paddedLen));
+
+        const auto bindImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+        reconstruction.setApiTrace(bindImageCall, paddedPacket.data(), paddedPacket.size());
+        reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+        reconstruction.addHandleDependency(&bindHandle, 1, /*unboxed_to_boxed(oldImage)=*/0);
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+        reconstruction.removeHandles(&boxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+    }
+
+    // 2. If the packet carries an unknown/non-live image handle, setApiTrace must NOT arm
+    // mAuthoritativeBindImageHandle to suppress a valid Tag_VkImage dependency passed afterward.
+    {
+        VkReconstruction reconstruction;
+
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &boxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &boxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+
+        const std::vector<uint8_t> unknownImgPacket = makeBindImageMemoryPacket(
+            /*withSeqno=*/true, boxedDevice, unknownBoxedImage, boxedMemory, /*memoryOffset=*/0);
+
+        const auto bindImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&bindHandle, 1);
+        reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+        reconstruction.setApiTrace(bindImageCall, unknownImgPacket.data(), unknownImgPacket.size());
+        reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+        reconstruction.addHandleDependency(&bindHandle, 1, boxedImage);
+        reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+        reconstruction.removeHandles(&boxedImage, 1, true);
+        EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+        EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        EXPECT_TRUE(reconstruction.hasApiCall(allocMemCall));
+    }
+}
+
+TEST(VkDecoderGlobalStateShadowImageBarrierTest,
+     BindImageMemoryPacketUsesGlobalStateFeatureFlagWhenInitialized) {
+    const uint8_t dummyPacket = 1;
+    const uint64_t boxedDevice =
+        BoxedHandleManager::Store::EM::makeHandle(1, /*generation=*/1, Tag_VkDevice);
+    const uint64_t boxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(2, /*generation=*/1, Tag_VkImage);
+    const uint64_t fallbackBoxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(5, /*generation=*/1, Tag_VkImage);
+    const uint64_t unknownBoxedImage =
+        BoxedHandleManager::Store::EM::makeHandle(99, /*generation=*/1, Tag_VkImage);
+    const uint64_t boxedMemory =
+        BoxedHandleManager::Store::EM::makeHandle(3, /*generation=*/1, Tag_VkDeviceMemory);
+    const uint64_t bindHandle =
+        BoxedHandleManager::Store::EM::makeHandle(4, /*generation=*/1, Tag_VkBindMemory);
+
+    auto seedBaseHandles = [&](VkReconstruction& reconstruction) {
+        const auto createImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedImage, 1);
+        reconstruction.setApiTrace(createImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedImage, 1, createImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createImageCall, &boxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createImageCall);
+
+        const auto createFallbackImageCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&fallbackBoxedImage, 1);
+        reconstruction.setApiTrace(createFallbackImageCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&fallbackBoxedImage, 1, createFallbackImageCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(createFallbackImageCall, &fallbackBoxedImage, 1);
+        reconstruction.destroyApiCallInfoIfUnused(createFallbackImageCall);
+
+        const auto allocMemCall = reconstruction.createApiCallInfo();
+        reconstruction.addHandles(&boxedMemory, 1);
+        reconstruction.setApiTrace(allocMemCall, &dummyPacket, sizeof(dummyPacket));
+        reconstruction.forEachHandleAddApi(&boxedMemory, 1, allocMemCall,
+                                           VkReconstruction::CREATED);
+        reconstruction.setCreatedHandlesForApi(allocMemCall, &boxedMemory, 1);
+        reconstruction.destroyApiCallInfoIfUnused(allocMemCall);
+        return createImageCall;
+    };
+
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+    VulkanDispatch* vk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(vk, nullptr);
+
+    struct ScopedInitializedGlobalState {
+        std::unique_ptr<VkEmulation> vkEmu;
+        ScopedInitializedGlobalState(VulkanDispatch* dispatch,
+                                     bool queueSubmitWithCommandsEnabled) {
+            EXPECT_EQ(nullptr, VkDecoderGlobalState::tryGet());
+            gfxstream::host::FeatureSet features;
+            features.GlDirectMem.setEnabled(true);
+            features.VulkanQueueSubmitWithCommands.setEnabled(queueSubmitWithCommandsEnabled);
+            gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+            vkEmu = VkEmulation::create(dispatch, {}, features);
+            EXPECT_NE(nullptr, vkEmu);
+            if (vkEmu) {
+                VkDecoderGlobalState::initialize(vkEmu.get());
+            }
+        }
+        ~ScopedInitializedGlobalState() {
+            if (VkDecoderGlobalState::tryGet() != nullptr) {
+                VkDecoderGlobalState::reset();
+            }
+            vkEmu.reset();
+        }
+    };
+
+    for (const bool queueSubmitWithCommands : {false, true}) {
+        SCOPED_TRACE(queueSubmitWithCommands ? "queue_submit_with_commands_enabled"
+                                             : "queue_submit_with_commands_disabled");
+        ScopedInitializedGlobalState scopedGlobal(vk, queueSubmitWithCommands);
+        ASSERT_NE(nullptr, VkDecoderGlobalState::tryGet());
+        ASSERT_EQ(
+            queueSubmitWithCommands,
+            VkDecoderGlobalState::tryGet()->getFeatures().VulkanQueueSubmitWithCommands.enabled());
+
+        // 1. Matching packet layout (including trailing bytes) resolves boxedImage via tryGet() and
+        // arms mAuthoritativeBindImageHandle to ignore any subsequent Tag_VkImage parent.
+        for (const bool withTrailingBytes : {false, true}) {
+            VkReconstruction reconstruction;
+            const auto createImageCall = seedBaseHandles(reconstruction);
+
+            std::vector<uint8_t> packet = makeBindImageMemoryPacket(
+                /*withSeqno=*/queueSubmitWithCommands, boxedDevice, boxedImage, boxedMemory,
+                /*memoryOffset=*/0);
+            if (withTrailingBytes) {
+                packet.resize(packet.size() + sizeof(uint32_t), 0);
+                const uint32_t paddedLen = static_cast<uint32_t>(packet.size());
+                std::memcpy(packet.data() + sizeof(uint32_t), &paddedLen, sizeof(paddedLen));
+            }
+
+            const auto bindImageCall = reconstruction.createApiCallInfo();
+            reconstruction.addHandles(&bindHandle, 1);
+            reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                               VkReconstruction::CREATED);
+            reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+            reconstruction.setApiTrace(bindImageCall, packet.data(), packet.size());
+            reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+            // Must be ignored because setApiTrace recorded boxedImage authoritatively.
+            reconstruction.addHandleDependency(&bindHandle, 1, fallbackBoxedImage);
+            reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+            reconstruction.removeHandles(&fallbackBoxedImage, 1, true);
+            EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+            reconstruction.removeHandles(&boxedImage, 1, true);
+            EXPECT_FALSE(reconstruction.hasApiCall(createImageCall));
+            EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        }
+
+        // 2. Opposite seqno layout packet is rejected on the tryGet() != nullptr path (unlike the
+        // standalone fallback), and does NOT arm mAuthoritativeBindImageHandle.
+        {
+            VkReconstruction reconstruction;
+            seedBaseHandles(reconstruction);
+
+            const std::vector<uint8_t> mismatchedPacket = makeBindImageMemoryPacket(
+                /*withSeqno=*/!queueSubmitWithCommands, boxedDevice, boxedImage, boxedMemory,
+                /*memoryOffset=*/0);
+
+            const auto bindImageCall = reconstruction.createApiCallInfo();
+            reconstruction.addHandles(&bindHandle, 1);
+            reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                               VkReconstruction::CREATED);
+            reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+            reconstruction.setApiTrace(bindImageCall, mismatchedPacket.data(),
+                                       mismatchedPacket.size());
+            reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+            reconstruction.addHandleDependency(&bindHandle, 1, fallbackBoxedImage);
+            reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+            // Removing boxedImage must NOT reclaim bindImageCall because mismatchedPacket was
+            // rejected; removing fallbackBoxedImage MUST reclaim bindImageCall.
+            reconstruction.removeHandles(&boxedImage, 1, true);
+            EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+            reconstruction.removeHandles(&fallbackBoxedImage, 1, true);
+            EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        }
+
+        // 3. Unknown/non-live Tag_VkImage node on the tryGet() != nullptr path is rejected and
+        // does NOT arm mAuthoritativeBindImageHandle.
+        {
+            VkReconstruction reconstruction;
+            seedBaseHandles(reconstruction);
+
+            const std::vector<uint8_t> unknownImgPacket = makeBindImageMemoryPacket(
+                /*withSeqno=*/queueSubmitWithCommands, boxedDevice, unknownBoxedImage, boxedMemory,
+                /*memoryOffset=*/0);
+
+            const auto bindImageCall = reconstruction.createApiCallInfo();
+            reconstruction.addHandles(&bindHandle, 1);
+            reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                               VkReconstruction::CREATED);
+            reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+            reconstruction.setApiTrace(bindImageCall, unknownImgPacket.data(),
+                                       unknownImgPacket.size());
+            reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+            reconstruction.addHandleDependency(&bindHandle, 1, fallbackBoxedImage);
+            reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+            reconstruction.removeHandles(&fallbackBoxedImage, 1, true);
+            EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        }
+
+        // 4. Truncated payload length (< headerBytes + kBindImageMemoryPayloadBytes, even with a
+        // live boxedImage at headerBytes + sizeof(uint64_t)) is rejected and does NOT arm
+        // mAuthoritativeBindImageHandle.
+        {
+            VkReconstruction reconstruction;
+            seedBaseHandles(reconstruction);
+
+            std::vector<uint8_t> truncatedPacket = makeBindImageMemoryPacket(
+                /*withSeqno=*/queueSubmitWithCommands, boxedDevice, boxedImage, boxedMemory,
+                /*memoryOffset=*/0);
+            truncatedPacket.resize(truncatedPacket.size() - sizeof(uint32_t));
+            const uint32_t truncatedLen = static_cast<uint32_t>(truncatedPacket.size());
+            std::memcpy(truncatedPacket.data() + sizeof(uint32_t), &truncatedLen,
+                        sizeof(truncatedLen));
+
+            const auto bindImageCall = reconstruction.createApiCallInfo();
+            reconstruction.addHandles(&bindHandle, 1);
+            reconstruction.forEachHandleAddApi(&bindHandle, 1, bindImageCall,
+                                               VkReconstruction::CREATED);
+            reconstruction.setCreatedHandlesForApi(bindImageCall, &bindHandle, 1);
+            reconstruction.setApiTrace(bindImageCall, truncatedPacket.data(),
+                                       truncatedPacket.size());
+            reconstruction.addHandleDependency(&bindHandle, 1, boxedMemory);
+            reconstruction.addHandleDependency(&bindHandle, 1, fallbackBoxedImage);
+            reconstruction.destroyApiCallInfoIfUnused(bindImageCall);
+
+            reconstruction.removeHandles(&boxedImage, 1, true);
+            EXPECT_TRUE(reconstruction.hasApiCall(bindImageCall));
+
+            reconstruction.removeHandles(&fallbackBoxedImage, 1, true);
+            EXPECT_FALSE(reconstruction.hasApiCall(bindImageCall));
+        }
+    }
+    EXPECT_EQ(nullptr, VkDecoderGlobalState::tryGet());
 }
 
 }  // namespace

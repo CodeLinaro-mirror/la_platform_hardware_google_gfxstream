@@ -16,9 +16,11 @@
 set -e
 
 DEQP_BINARY=""
+DEQP_CASELIST_FILE_ARG=""
 DEQP_CASES=""
 DEQP_QPA_TO_TEST_XML=""
-GRAPHICS_DRIVERS_DIR=""
+HOST_DRIVERS_DIR=""
+HOST_VULKAN_DRIVER_MANIFEST=""
 KUMQUAT_BINARY=""
 RENDERER_FEATURES=""
 VULKAN_DRIVER=""
@@ -28,14 +30,20 @@ for arg in "$@"; do
     --deqp_binary=*)
       DEQP_BINARY="${arg#*=}"
       ;;
+    --deqp_caselist_file=*)
+      DEQP_CASELIST_FILE_ARG="${arg#*=}"
+      ;;
     --deqp_cases=*)
       DEQP_CASES="${arg#*=}"
       ;;
     --deqp_qpa_to_test_xml=*)
       DEQP_QPA_TO_TEST_XML="${arg#*=}"
       ;;
-    --graphics_drivers_dir=*)
-      GRAPHICS_DRIVERS_DIR="${arg#*=}"
+    --host_drivers_dir=*)
+      HOST_DRIVERS_DIR="${arg#*=}"
+      ;;
+    --host_vulkan_driver_manifest=*)
+      HOST_VULKAN_DRIVER_MANIFEST="${arg#*=}"
       ;;
     --kumquat_binary=*)
       KUMQUAT_BINARY="${arg#*=}"
@@ -57,8 +65,8 @@ if [[ -z "${DEQP_BINARY}" ]]; then
   echo "Missing required --deqp_binary flag." >&2
   exit 1
 fi
-if [[ -z "${DEQP_CASES}" ]]; then
-  echo "Missing required --deqp_cases flag." >&2
+if [[ -z "${DEQP_CASES}" ]] && [[ -z "${DEQP_CASELIST_FILE_ARG}" ]]; then
+  echo "Missing required --deqp_cases or --deqp_caselist_file flag." >&2
   exit 1
 fi
 if [[ -z "${DEQP_QPA_TO_TEST_XML}" ]]; then
@@ -76,6 +84,10 @@ fi
 
 function get_absolute_path() {
   local p="$1"
+  if [[ -z "$p" ]]; then
+    echo ""
+    return
+  fi
   if [[ "$p" != /* ]]; then
     if [ -e "$p" ]; then
       p="$PWD/$p"
@@ -98,33 +110,31 @@ function shard_file() {
 }
 
 DEQP_BINARY="$(get_absolute_path "${DEQP_BINARY}")"
+DEQP_CASELIST_FILE_ARG="$(get_absolute_path "${DEQP_CASELIST_FILE_ARG}")"
 DEQP_DATA_PATH="$(dirname "${DEQP_BINARY}")/external/vulkancts/data"
 DEQP_QPA_TO_TEST_XML="$(get_absolute_path "${DEQP_QPA_TO_TEST_XML}")"
+HOST_DRIVERS_DIR="$(get_absolute_path "${HOST_DRIVERS_DIR}")"
+HOST_VULKAN_DRIVER_MANIFEST="$(get_absolute_path "${HOST_VULKAN_DRIVER_MANIFEST}")"
 KUMQUAT_BINARY="$(get_absolute_path "${KUMQUAT_BINARY}")"
 VULKAN_DRIVER="$(get_absolute_path "${VULKAN_DRIVER}")"
 
 echo "dEQP wrapper:"
 echo "  - dEQP cases: ${DEQP_CASES}"
+echo "  - dEQP caselist file: ${DEQP_CASELIST_FILE_ARG}"
 echo "  - dEQP binary: ${DEQP_BINARY}"
 echo "  - dEQP data path: ${DEQP_DATA_PATH}"
 echo "  - dEQP QPA to test.xml converter: ${DEQP_QPA_TO_TEST_XML}"
 echo "  - Kumquat binary: ${KUMQUAT_BINARY}"
-echo "  - Vulkan driver: ${VULKAN_DRIVER}"
+echo "  - Guest Vulkan driver: ${VULKAN_DRIVER}"
+echo "  - Host drivers dir: ${HOST_DRIVERS_DIR}"
+echo "  - Host Vulkan driver manifest: ${HOST_VULKAN_DRIVER_MANIFEST}"
 
-if [[ -n "${GRAPHICS_DRIVERS_DIR}" ]]; then
-  GRAPHICS_DRIVERS_DIR="$(get_absolute_path "${GRAPHICS_DRIVERS_DIR}")"
-  if [ -d "${GRAPHICS_DRIVERS_DIR}" ]; then
-    export LD_LIBRARY_PATH="${GRAPHICS_DRIVERS_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-    if [ -f "${GRAPHICS_DRIVERS_DIR}/vk_lavapipe_icd.json" ]; then
-      export VK_DRIVER_FILES="${GRAPHICS_DRIVERS_DIR}/vk_lavapipe_icd.json"
-      export VK_ICD_FILENAMES="${GRAPHICS_DRIVERS_DIR}/vk_lavapipe_icd.json"
-      echo "  - Host Vulkan ICD: ${VK_DRIVER_FILES}"
-    elif [ -f "${GRAPHICS_DRIVERS_DIR}/vk_swiftshader_icd.json" ]; then
-      export VK_DRIVER_FILES="${GRAPHICS_DRIVERS_DIR}/vk_swiftshader_icd.json"
-      export VK_ICD_FILENAMES="${GRAPHICS_DRIVERS_DIR}/vk_swiftshader_icd.json"
-      echo "  - Host Vulkan ICD: ${VK_DRIVER_FILES}"
-    fi
-  fi
+if [[ -n "${HOST_DRIVERS_DIR}" ]]; then
+  export LD_LIBRARY_PATH="${HOST_DRIVERS_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+if [[ -n "${HOST_VULKAN_DRIVER_MANIFEST}" ]]; then
+  export VK_DRIVER_FILES="${HOST_VULKAN_DRIVER_MANIFEST}"
+  export VK_ICD_FILENAMES="${HOST_VULKAN_DRIVER_MANIFEST}"
 fi
 
 WORK_DIR="$(mktemp -d "${TEST_TMPDIR:-/tmp}/gfxstream_deqp_vk.XXXXXX")"
@@ -159,22 +169,26 @@ DEQP_CASELIST_FILE="${WORK_DIR}/deqp_caselist.txt"
 DEQP_SHARDED_CASELIST_FILE="${WORK_DIR}/sharded_deqp_caselist.txt"
 DEQP_SHADERCACHE_FILE="${WORK_DIR}/shadercache.bin"
 
-"${DEQP_BINARY}" \
-  --deqp-runmode=txt-caselist \
-  --deqp-archive-dir="${DEQP_DATA_PATH}" \
-  --deqp-caselist-export-file="${DEQP_RAW_CASELIST_FILE}" \
-  --deqp-shadercache-filename="${DEQP_SHADERCACHE_FILE}" \
-  --deqp-log-filename="${WORK_DIR}/caselist_export.qpa" \
-  --deqp-case="${DEQP_CASES}"
-sed -n 's/^TEST: //p' "${DEQP_RAW_CASELIST_FILE}" > "${DEQP_CASELIST_FILE}"
-rm -f "${DEQP_RAW_CASELIST_FILE}" "${WORK_DIR}/caselist_export.qpa"
+if [[ -n "${DEQP_CASES}" ]]; then
+  "${DEQP_BINARY}" \
+    --deqp-runmode=txt-caselist \
+    --deqp-archive-dir="${DEQP_DATA_PATH}" \
+    --deqp-caselist-export-file="${DEQP_RAW_CASELIST_FILE}" \
+    --deqp-shadercache-filename="${DEQP_SHADERCACHE_FILE}" \
+    --deqp-log-filename="${WORK_DIR}/caselist_export.qpa" \
+    --deqp-case="${DEQP_CASES}"
+  sed -n 's/^TEST: //p' "${DEQP_RAW_CASELIST_FILE}" > "${DEQP_CASELIST_FILE}"
+  rm -f "${DEQP_RAW_CASELIST_FILE}" "${WORK_DIR}/caselist_export.qpa"
+else
+  DEQP_CASELIST_FILE="${DEQP_CASELIST_FILE_ARG}"
+fi
 
 # Relies entirely on Bazel native sharding env vars:
 SHARD_IDX="${TEST_SHARD_INDEX:-0}"
 SHARD_CNT="${TEST_TOTAL_SHARDS:-1}"
 
 if [ ! -s "${DEQP_CASELIST_FILE}" ]; then
-  echo "Error: dEQP caselist file is empty for cases: ${DEQP_CASES}" >&2
+  echo "Error: dEQP caselist file is empty." >&2
   exit 1
 fi
 
