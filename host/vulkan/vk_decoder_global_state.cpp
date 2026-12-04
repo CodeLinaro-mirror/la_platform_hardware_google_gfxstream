@@ -441,7 +441,11 @@ class VkDecoderGlobalState::Impl {
     bool vkCleanupEnabled() const { return mVkCleanupEnabled; }
 
     const gfxstream::host::FeatureSet& getFeatures() const {
+#ifdef CONFIG_AEMU
         return m_vkEmulation ? m_vkEmulation->getFeatures() : mTestFeatures;
+#else
+        return m_vkEmulation->getFeatures();
+#endif
     }
 
     void loadEvents(gfxstream::Stream* stream) REQUIRES(mMutex) {
@@ -15143,18 +15147,22 @@ class VkDecoderGlobalState::Impl {
     std::unordered_map<LinearImageCreateInfo, LinearImageProperties, LinearImageCreateInfo::Hash>
         mLinearImageProperties GUARDED_BY(mMutex);
 
+#ifdef CONFIG_AEMU
     // Temporary hook for studio-only vk_decoder_global_state_internal_unittest.cpp.
     struct InternalTestTag {};
     explicit Impl(InternalTestTag) : m_vk(vkDispatch()), m_vkEmulation(nullptr) {}
     friend struct VkDecoderGlobalStateInternalTestPeer;
 
     gfxstream::host::FeatureSet mTestFeatures;
+#endif
 };
 
 VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
     : mImpl(new VkDecoderGlobalState::Impl(emulation)) {}
 
+#ifdef CONFIG_AEMU
 VkDecoderGlobalState::VkDecoderGlobalState(std::unique_ptr<Impl> impl) : mImpl(std::move(impl)) {}
+#endif
 
 VkDecoderGlobalState::~VkDecoderGlobalState() = default;
 

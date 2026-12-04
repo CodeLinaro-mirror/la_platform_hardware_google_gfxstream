@@ -18,6 +18,8 @@
 // here; add new unit tests to the upstream/GitHub version of
 // vk_decoder_global_state_unittest.cpp using public VkDecoderGlobalState APIs.
 
+#ifdef CONFIG_AEMU
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -4247,3 +4249,5 @@ TEST(VkDecoderGlobalStateProcessCleanupLeakTest,
 }  // namespace vk
 }  // namespace host
 }  // namespace gfxstream
+
+#endif  // CONFIG_AEMU
