@@ -441,11 +441,7 @@ class VkDecoderGlobalState::Impl {
     bool vkCleanupEnabled() const { return mVkCleanupEnabled; }
 
     const gfxstream::host::FeatureSet& getFeatures() const {
-#ifdef CONFIG_AEMU
-        return m_vkEmulation ? m_vkEmulation->getFeatures() : mTestFeatures;
-#else
         return m_vkEmulation->getFeatures();
-#endif
     }
 
     void loadEvents(gfxstream::Stream* stream) REQUIRES(mMutex) {
@@ -3138,50 +3134,55 @@ class VkDecoderGlobalState::Impl {
         VkPhysicalDevicePortabilitySubsetFeaturesKHR supportedPortabilityFeatures = {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR, nullptr};
         if (m_vkEmulation->supportsPortabilityEnumeration()) {
-            VkPhysicalDeviceFeatures2 features2 = {
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                .pNext = &supportedPortabilityFeatures,
-            };
-            vk->vkGetPhysicalDeviceFeatures2(physicalDevice, &features2);
+            auto getPhysicalDeviceFeatures2 = vk->vkGetPhysicalDeviceFeatures2
+                                                  ? vk->vkGetPhysicalDeviceFeatures2
+                                                  : vk->vkGetPhysicalDeviceFeatures2KHR;
+            if (getPhysicalDeviceFeatures2) {
+                VkPhysicalDeviceFeatures2 features2 = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                    .pNext = &supportedPortabilityFeatures,
+                };
+                getPhysicalDeviceFeatures2(physicalDevice, &features2);
 
-            if (mVerbosePrints) {
-                GFXSTREAM_VERBOSE(
-                        "VERBOSE:%s: MoltenVK supportedPortabilityFeatures\n"
-                        "constantAlphaColorBlendFactors = %d\n"
-                        "events = %d\n"
-                        "imageViewFormatReinterpretation = %d\n"
-                        "imageViewFormatSwizzle = %d\n"
-                        "imageView2DOn3DImage = %d\n"
-                        "multisampleArrayImage = %d\n"
-                        "mutableComparisonSamplers = %d\n"
-                        "pointPolygons = %d\n"
-                        "samplerMipLodBias = %d\n"
-                        "separateStencilMaskRef = %d\n"
-                        "shaderSampleRateInterpolationFunctions = %d\n"
-                        "tessellationIsolines = %d\n"
-                        "tessellationPointMode = %d\n"
-                        "triangleFans = %d\n"
-                        "vertexAttributeAccessBeyondStride = %d\n",
-                        __func__, supportedPortabilityFeatures.constantAlphaColorBlendFactors,
-                        supportedPortabilityFeatures.events,
-                        supportedPortabilityFeatures.imageViewFormatReinterpretation,
-                        supportedPortabilityFeatures.imageViewFormatSwizzle,
-                        supportedPortabilityFeatures.imageView2DOn3DImage,
-                        supportedPortabilityFeatures.multisampleArrayImage,
-                        supportedPortabilityFeatures.mutableComparisonSamplers,
-                        supportedPortabilityFeatures.pointPolygons,
-                        supportedPortabilityFeatures.samplerMipLodBias,
-                        supportedPortabilityFeatures.separateStencilMaskRef,
-                        supportedPortabilityFeatures.shaderSampleRateInterpolationFunctions,
-                        supportedPortabilityFeatures.tessellationIsolines,
-                        supportedPortabilityFeatures.tessellationPointMode,
-                        supportedPortabilityFeatures.triangleFans,
-                        supportedPortabilityFeatures.vertexAttributeAccessBeyondStride);
+                if (mVerbosePrints) {
+                    GFXSTREAM_VERBOSE(
+                            "VERBOSE:%s: MoltenVK supportedPortabilityFeatures\n"
+                            "constantAlphaColorBlendFactors = %d\n"
+                            "events = %d\n"
+                            "imageViewFormatReinterpretation = %d\n"
+                            "imageViewFormatSwizzle = %d\n"
+                            "imageView2DOn3DImage = %d\n"
+                            "multisampleArrayImage = %d\n"
+                            "mutableComparisonSamplers = %d\n"
+                            "pointPolygons = %d\n"
+                            "samplerMipLodBias = %d\n"
+                            "separateStencilMaskRef = %d\n"
+                            "shaderSampleRateInterpolationFunctions = %d\n"
+                            "tessellationIsolines = %d\n"
+                            "tessellationPointMode = %d\n"
+                            "triangleFans = %d\n"
+                            "vertexAttributeAccessBeyondStride = %d\n",
+                            __func__, supportedPortabilityFeatures.constantAlphaColorBlendFactors,
+                            supportedPortabilityFeatures.events,
+                            supportedPortabilityFeatures.imageViewFormatReinterpretation,
+                            supportedPortabilityFeatures.imageViewFormatSwizzle,
+                            supportedPortabilityFeatures.imageView2DOn3DImage,
+                            supportedPortabilityFeatures.multisampleArrayImage,
+                            supportedPortabilityFeatures.mutableComparisonSamplers,
+                            supportedPortabilityFeatures.pointPolygons,
+                            supportedPortabilityFeatures.samplerMipLodBias,
+                            supportedPortabilityFeatures.separateStencilMaskRef,
+                            supportedPortabilityFeatures.shaderSampleRateInterpolationFunctions,
+                            supportedPortabilityFeatures.tessellationIsolines,
+                            supportedPortabilityFeatures.tessellationPointMode,
+                            supportedPortabilityFeatures.triangleFans,
+                            supportedPortabilityFeatures.vertexAttributeAccessBeyondStride);
+                }
+
+                // Insert into device create info chain
+                supportedPortabilityFeatures.pNext = const_cast<void*>(createInfoFiltered.pNext);
+                createInfoFiltered.pNext = &supportedPortabilityFeatures;
             }
-
-            // Insert into device create info chain
-            supportedPortabilityFeatures.pNext = const_cast<void*>(createInfoFiltered.pNext);
-            createInfoFiltered.pNext = &supportedPortabilityFeatures;
         }
 #endif
 
@@ -14127,6 +14128,14 @@ class VkDecoderGlobalState::Impl {
             return;
         }
 
+        auto getPhysicalDeviceExternalFenceProperties =
+            vk->vkGetPhysicalDeviceExternalFenceProperties
+                ? vk->vkGetPhysicalDeviceExternalFenceProperties
+                : vk->vkGetPhysicalDeviceExternalFencePropertiesKHR;
+        if (!getPhysicalDeviceExternalFenceProperties) {
+            return;
+        }
+
         VkExternalFenceHandleTypeFlagBits handleTypes[] = {
             VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR,
             VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT,
@@ -14141,8 +14150,8 @@ class VkDecoderGlobalState::Impl {
             VkPhysicalDeviceExternalFenceInfo externalFenceInfo = {
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, nullptr, handleType};
 
-            vk->vkGetPhysicalDeviceExternalFenceProperties(physicalDevice, &externalFenceInfo,
-                                                           &externalFenceProps);
+            getPhysicalDeviceExternalFenceProperties(physicalDevice, &externalFenceInfo,
+                                                     &externalFenceProps);
 
             if ((externalFenceProps.externalFenceFeatures &
                  (VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT)) == 0) {
@@ -14281,6 +14290,14 @@ class VkDecoderGlobalState::Impl {
             return;
         }
 
+        auto getPhysicalDeviceExternalSemaphoreProperties =
+            vk->vkGetPhysicalDeviceExternalSemaphoreProperties
+                ? vk->vkGetPhysicalDeviceExternalSemaphoreProperties
+                : vk->vkGetPhysicalDeviceExternalSemaphorePropertiesKHR;
+        if (!getPhysicalDeviceExternalSemaphoreProperties) {
+            return;
+        }
+
         VkExternalSemaphoreHandleTypeFlagBits handleTypes[] = {
             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR,
             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
@@ -14295,7 +14312,7 @@ class VkDecoderGlobalState::Impl {
             VkPhysicalDeviceExternalSemaphoreInfo externalSemaphoreInfo = {
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO, nullptr, handleType};
 
-            vk->vkGetPhysicalDeviceExternalSemaphoreProperties(
+            getPhysicalDeviceExternalSemaphoreProperties(
                 physicalDevice, &externalSemaphoreInfo, &externalSemaphoreProps);
 
             if ((externalSemaphoreProps.externalSemaphoreFeatures &
@@ -14349,9 +14366,9 @@ class VkDecoderGlobalState::Impl {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
             .pNext = &swapchainMaintenance1Features,
         };
-        if (hasGetPhysicalDeviceFeatures2) {
+        if (hasGetPhysicalDeviceFeatures2 && vk->vkGetPhysicalDeviceFeatures2) {
             vk->vkGetPhysicalDeviceFeatures2(physicalDevice, &features2);
-        } else if (hasGetPhysicalDeviceFeatures2KHR) {
+        } else if (hasGetPhysicalDeviceFeatures2KHR && vk->vkGetPhysicalDeviceFeatures2KHR) {
             vk->vkGetPhysicalDeviceFeatures2KHR(physicalDevice, &features2);
         } else {
             return false;
@@ -15146,23 +15163,10 @@ class VkDecoderGlobalState::Impl {
 
     std::unordered_map<LinearImageCreateInfo, LinearImageProperties, LinearImageCreateInfo::Hash>
         mLinearImageProperties GUARDED_BY(mMutex);
-
-#ifdef CONFIG_AEMU
-    // Temporary hook for studio-only vk_decoder_global_state_internal_unittest.cpp.
-    struct InternalTestTag {};
-    explicit Impl(InternalTestTag) : m_vk(vkDispatch()), m_vkEmulation(nullptr) {}
-    friend struct VkDecoderGlobalStateInternalTestPeer;
-
-    gfxstream::host::FeatureSet mTestFeatures;
-#endif
 };
 
 VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
     : mImpl(new VkDecoderGlobalState::Impl(emulation)) {}
-
-#ifdef CONFIG_AEMU
-VkDecoderGlobalState::VkDecoderGlobalState(std::unique_ptr<Impl> impl) : mImpl(std::move(impl)) {}
-#endif
 
 VkDecoderGlobalState::~VkDecoderGlobalState() = default;
 
