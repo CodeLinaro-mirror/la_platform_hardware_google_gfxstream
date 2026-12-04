@@ -281,11 +281,11 @@ void SyncThread::doSyncWait(EmulatedEglFenceSync* fenceSync, std::function<void(
 void SyncThread::triggerWaitVk(vk::Boxed<VkFence> vkFence, uint64_t timeline) {
     auto fence = vk::VkDecoderGlobalState::get()->acquireSyncFdFence(vkFence);
     std::stringstream ss;
-    ss << "triggerWaitVk vkFence=0x" << std::hex << reinterpret_cast<uintptr_t>(vkFence.value())
+    ss << "triggerWaitVk vkFence=0x" << std::hex << vkFence.toRaw()
        << " timeline=0x" << std::hex << timeline;
     sendAsync(
-        [fence, timeline](WorkerId) {
-            doSyncWaitVk(fence, [timeline] {
+        [syncId = vkFence.toRaw(), fence, timeline](WorkerId) {
+            doSyncWaitVk(vk::Boxed<VkDevice>{}, syncId, fence, [timeline] {
                 DPRINT("vk wait done, use goldfish sync timeline inc");
                 gfxstream_sync_timeline_inc(timeline, kTimelineInterval);
             });
@@ -293,21 +293,22 @@ void SyncThread::triggerWaitVk(vk::Boxed<VkFence> vkFence, uint64_t timeline) {
         ss.str());
 }
 
-void SyncThread::triggerWaitVkWithCompletionCallback(vk::Boxed<VkFence> vkFence,
+void SyncThread::triggerWaitVkWithCompletionCallback(vk::Boxed<VkDevice> vkDevice,
+                                                     vk::Boxed<VkFence> vkFence,
                                                      FenceCompletionCallback cb) {
     auto fence = vk::VkDecoderGlobalState::get()->acquireSyncFdFence(vkFence);
     std::stringstream ss;
-    ss << "triggerWaitVkWithCompletionCallback vkFence=0x" << std::hex
-       << reinterpret_cast<uintptr_t>(vkFence.value());
-    sendAsync([fence, cb = std::move(cb)](WorkerId) { doSyncWaitVk(fence, std::move(cb)); },
+    ss << "triggerWaitVkWithCompletionCallback vkDevice=0x" << std::hex << vkDevice.toRaw()
+       << " vkFence=0x" << std::hex << vkFence.toRaw();
+    sendAsync([vkDevice, syncId = vkFence.toRaw(), fence, cb = std::move(cb)](
+                  WorkerId) { doSyncWaitVk(vkDevice, syncId, fence, std::move(cb)); },
               ss.str());
 }
 
 void SyncThread::triggerWaitVkQsriWithCompletionCallback(vk::Boxed<VkImage> vkImage,
                                                          FenceCompletionCallback cb) {
     std::stringstream ss;
-    ss << "triggerWaitVkQsriWithCompletionCallback vkImage=0x"
-       << reinterpret_cast<uintptr_t>(vkImage.value());
+    ss << "triggerWaitVkQsriWithCompletionCallback vkImage=0x" << std::hex << vkImage.toRaw();
     sendAsync(
         [vkImage, cb = std::move(cb)](WorkerId) {
             auto decoder = vk::VkDecoderGlobalState::get();
@@ -322,8 +323,8 @@ void SyncThread::triggerWaitVkQsriWithCompletionCallback(vk::Boxed<VkImage> vkIm
 }
 
 void SyncThread::triggerWaitVkQsri(vk::Boxed<VkImage> vkImage, uint64_t timeline) {
-     std::stringstream ss;
-    ss << "triggerWaitVkQsri vkImage=0x" << std::hex << vkImage.value()
+    std::stringstream ss;
+    ss << "triggerWaitVkQsri vkImage=0x" << std::hex << vkImage.toRaw()
        << " timeline=0x" << std::hex << timeline;
     sendAsync(
         [vkImage, timeline](WorkerId) {
@@ -435,12 +436,18 @@ void SyncThread::doSyncThreadCmd(Command&& command, WorkerId workerId) {
     command.mTask(workerId);
 }
 
-int SyncThread::doSyncWaitVk(const vk::VkDecoderGlobalState::SyncFdFence& fence,
+int SyncThread::doSyncWaitVk(vk::Boxed<VkDevice> vkDevice, uint64_t syncId,
+                             const vk::VkDecoderGlobalState::SyncFdFence& fence,
                              std::function<void()> onComplete) {
     DPRINT("enter");
 
     auto decoder = vk::VkDecoderGlobalState::get();
+    // Exactly one waitForSyncFdFence() for each acquired fence. A handle that did not
+    // resolve to a VkFence can be a sync exported by vkGetSemaphoreGOOGLE() instead.
     auto result = decoder->waitForSyncFdFence(fence, kDefaultTimeoutNsecs);
+    if (fence.fence == VK_NULL_HANDLE) {
+        result = decoder->waitForExportedSemaphoreSync(vkDevice, syncId, kDefaultTimeoutNsecs);
+    }
     if (result == VK_TIMEOUT) {
         DPRINT("SYNC_WAIT_VK timeout: vkFence=%p", fence.fence);
     } else if (result != VK_SUCCESS) {

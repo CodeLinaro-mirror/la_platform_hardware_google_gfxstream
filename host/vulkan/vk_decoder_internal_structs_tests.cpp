@@ -143,6 +143,117 @@ TEST_F(ExternalFencePoolTest, poolSkipsFencesThatCannotBeReused) {
     EXPECT_EQ(VK_NULL_HANDLE, mPool.pop(&createInfo, canReuse));
 }
 
+TEST_F(ExternalFencePoolTest, poolReuseIdleUnsignaledFenceWithoutReset) {
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, _)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkResetFences(_, _, _)).Times(0);
+
+    VkFence fence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkFenceCreateInfo createInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = 0,
+    };
+    mPool.add(fence, ExternalFencePool<MockDispatch>::PooledFenceState::kIdleUnsignaled);
+
+    EXPECT_EQ(fence, mPool.pop(&createInfo));
+    EXPECT_EQ(VK_NULL_HANDLE, mPool.pop(&createInfo));
+}
+
+TEST_F(ExternalFencePoolTest, poolIdleUnsignaledFenceNotReusedAsSignaled) {
+    VkFence idleFence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkFence signaledFence = reinterpret_cast<VkFence>(0x2234'0000);
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, idleFence)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, signaledFence)).WillOnce(Return(VK_SUCCESS));
+    EXPECT_CALL(mMockDispatch, vkResetFences(_, _, _)).Times(0);
+
+    VkFenceCreateInfo signaledCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+    };
+    mPool.add(idleFence, ExternalFencePool<MockDispatch>::PooledFenceState::kIdleUnsignaled);
+    mPool.add(signaledFence, ExternalFencePool<MockDispatch>::PooledFenceState::kPendingOrSignaled);
+
+    EXPECT_EQ(signaledFence, mPool.pop(&signaledCreateInfo));
+    EXPECT_EQ(VK_NULL_HANDLE, mPool.pop(&signaledCreateInfo));
+}
+
+TEST_F(ExternalFencePoolTest, poolIdleUnsignaledRespectsCanReuseAndPreferredForUnsignaled) {
+    VkFence pinnedIdle = reinterpret_cast<VkFence>(0x1234'0000);
+    VkFence freeIdle = reinterpret_cast<VkFence>(0x2234'0000);
+    VkFence signaledFence = reinterpret_cast<VkFence>(0x3234'0000);
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(_, _)).Times(0);
+    EXPECT_CALL(mMockDispatch, vkResetFences(_, _, _)).Times(0);
+
+    mPool.add(signaledFence, ExternalFencePool<MockDispatch>::PooledFenceState::kPendingOrSignaled);
+    mPool.add(pinnedIdle, ExternalFencePool<MockDispatch>::PooledFenceState::kIdleUnsignaled);
+    mPool.add(freeIdle, ExternalFencePool<MockDispatch>::PooledFenceState::kIdleUnsignaled);
+
+    bool unpin = false;
+    auto canReuse = [&](VkFence candidate) { return unpin || candidate != pinnedIdle; };
+    VkFenceCreateInfo createInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = 0,
+    };
+
+    EXPECT_EQ(freeIdle, mPool.pop(&createInfo, canReuse));
+
+    unpin = true;
+    EXPECT_EQ(pinnedIdle, mPool.pop(&createInfo, canReuse));
+}
+
+TEST_F(ExternalFencePoolTest, poolInvokesOnBeforeReuseBeforeReset) {
+    VkFence fence = reinterpret_cast<VkFence>(0x1234'0000);
+    MockFunction<void(VkFence)> onBeforeReuse;
+    {
+        InSequence s;
+        EXPECT_CALL(mMockDispatch, vkGetFenceStatus(mDevice, fence)).WillOnce(Return(VK_SUCCESS));
+        EXPECT_CALL(onBeforeReuse, Call(fence));
+        EXPECT_CALL(mMockDispatch, vkResetFences(mDevice, 1, _)).WillOnce(Return(VK_SUCCESS));
+    }
+
+    VkFenceCreateInfo createInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = 0,
+    };
+    mPool.add(fence);
+
+    EXPECT_EQ(fence, mPool.pop(&createInfo, /*canReuse=*/nullptr, onBeforeReuse.AsStdFunction()));
+}
+
+TEST_F(ExternalFencePoolTest, poolInvokesOnBeforeReuseWithoutReset) {
+    VkFence idleFence = reinterpret_cast<VkFence>(0x1234'0000);
+    VkFence signaledFence = reinterpret_cast<VkFence>(0x2234'0000);
+    MockFunction<void(VkFence)> onBeforeReuse;
+
+    EXPECT_CALL(mMockDispatch, vkGetFenceStatus(mDevice, signaledFence))
+        .WillOnce(Return(VK_SUCCESS));
+    EXPECT_CALL(mMockDispatch, vkResetFences(_, _, _)).Times(0);
+    EXPECT_CALL(onBeforeReuse, Call(idleFence));
+    EXPECT_CALL(onBeforeReuse, Call(signaledFence));
+
+    mPool.add(idleFence, ExternalFencePool<MockDispatch>::PooledFenceState::kIdleUnsignaled);
+    mPool.add(signaledFence, ExternalFencePool<MockDispatch>::PooledFenceState::kPendingOrSignaled);
+
+    VkFenceCreateInfo unsignaledCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = 0,
+    };
+    VkFenceCreateInfo signaledCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = 0,
+        .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+    };
+
+    EXPECT_EQ(idleFence, mPool.pop(&unsignaledCreateInfo, /*canReuse=*/nullptr,
+                                   onBeforeReuse.AsStdFunction()));
+    EXPECT_EQ(signaledFence,
+              mPool.pop(&signaledCreateInfo, /*canReuse=*/nullptr, onBeforeReuse.AsStdFunction()));
+}
+
 TEST_F(ExternalFencePoolTest, poolPopAll) {
     VkFence fence1 = reinterpret_cast<VkFence>(0x1234'0000);
     VkFence fence2 = reinterpret_cast<VkFence>(0x2234'0000);
@@ -302,14 +413,40 @@ TEST(VkDecoderGlobalStateDescriptorUpdateTemplateTest, linearizedEntriesSkipWhol
 }
 
 TEST(BoxedHandleTest, BoxedWrapperFromRawAndValue) {
+    // Compile-time type safety invariants.
+    static_assert(!std::is_convertible_v<VkFence, Boxed<VkFence>>);
+    static_assert(!std::is_convertible_v<Boxed<VkFence>, VkFence>);
+    static_assert(!std::is_convertible_v<VkDevice, Boxed<VkDevice>>);
+    static_assert(!std::is_convertible_v<Boxed<VkDevice>, VkDevice>);
+    static_assert(!std::is_constructible_v<Boxed<VkImage>, Boxed<VkBuffer>>);
+    static_assert(!std::is_constructible_v<Boxed<VkImage>, VkBuffer>);
+    static_assert(!std::is_convertible_v<BoxedHandle, UnboxedHandle>);
+    static_assert(!std::is_convertible_v<UnboxedHandle, BoxedHandle>);
+    static_assert(!std::is_convertible_v<BoxedHandle, uint64_t>);
+    static_assert(!std::is_convertible_v<uint64_t, BoxedHandle>);
+    static_assert(!std::is_convertible_v<UnboxedHandle, uint64_t>);
+    static_assert(!std::is_convertible_v<uint64_t, UnboxedHandle>);
+    static_assert(BoxedHandleTraits<VkFence>::kIsVulkanHandle);
+    static_assert(!BoxedHandleTraits<VkFence>::kIsDispatchable);
+    static_assert(BoxedHandleTraits<VkDevice>::kIsVulkanHandle);
+    static_assert(BoxedHandleTraits<VkDevice>::kIsDispatchable);
+    static_assert(!BoxedHandleTraits<int>::kIsVulkanHandle);
+    static_assert(!BoxedHandleTraits<uint64_t>::kIsVulkanHandle);
+    static_assert(!BoxedHandleTraits<Boxed<VkFence>>::kIsVulkanHandle);
+
     Boxed<VkFence> empty;
     EXPECT_FALSE(static_cast<bool>(empty));
     EXPECT_EQ(VK_NULL_HANDLE, empty.value());
+    EXPECT_EQ(0u, empty.toRaw());
+    EXPECT_EQ(kNullBoxedHandle, empty.toBoxedHandle());
     EXPECT_EQ(Boxed<VkFence>(), empty);
 
     constexpr uint64_t kRawFence = 0x1234'5678ULL;
     Boxed<VkFence> fromRaw = Boxed<VkFence>::fromRaw(kRawFence);
     EXPECT_TRUE(static_cast<bool>(fromRaw));
+    EXPECT_EQ(kRawFence, fromRaw.toRaw());
+    EXPECT_EQ(BoxedHandle{kRawFence}, fromRaw.toBoxedHandle());
+    EXPECT_EQ(fromRaw, Boxed<VkFence>::fromBoxedHandle(fromRaw.toBoxedHandle()));
     EXPECT_EQ(reinterpret_cast<VkFence>(static_cast<uintptr_t>(kRawFence)), fromRaw.value());
     EXPECT_EQ(Boxed<VkFence>(fromRaw.value()), fromRaw);
     EXPECT_NE(empty, fromRaw);

@@ -20,6 +20,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <variant>
@@ -45,7 +46,8 @@ enum class DeviceOpStatus { kPending, kDone, kFailure };
 // Helper class to track the completion of host operations for a specific VkDevice.
 class DeviceOpTracker {
    public:
-    DeviceOpTracker(VkDevice device, VulkanDispatch* deviceDispatch);
+    DeviceOpTracker(VkDevice device, VulkanDispatch* deviceDispatch,
+                    std::chrono::milliseconds autoDeleteTimeThreshold = std::chrono::seconds(5));
 
     DeviceOpTracker(const DeviceOpTracker& rhs) = delete;
     DeviceOpTracker& operator=(const DeviceOpTracker& rhs) = delete;
@@ -65,20 +67,36 @@ class DeviceOpTracker {
     // objects.
     void PollAndProcessGarbage();
 
+    // Completes any pending ops that poll `fence` and stops polling it. Used when the caller
+    // knows `fence` is signaled or idle and is about to reset or rebind it, after which `fence`
+    // no longer describes those ops.
+    void CompletePendingOpsForFence(VkFence fence);
+
+    // Returns a waitable for a pending op still polling `fence`, if any.
+    std::optional<DeviceOpWaitable> GetPendingOpWaitableForFence(VkFence fence);
+
     void OnDestroyDevice();
 
    private:
     VkDevice mDevice = VK_NULL_HANDLE;
     VulkanDispatch* mDeviceDispatch = nullptr;
+    std::chrono::milliseconds mAutoDeleteTimeThreshold;
 
     friend class DeviceOpBuilder;
 
     using OpPollingFunction = std::function<DeviceOpStatus()>;
 
-    void AddPendingDeviceOp(OpPollingFunction pollFunction);
+    // `fence`, `promise`, and `waitable` are set for an op that polls a caller-owned fence,
+    // allowing CompletePendingOpsForFence() and GetPendingOpWaitableForFence() to track it.
+    void AddPendingDeviceOp(OpPollingFunction pollFunction, VkFence fence = VK_NULL_HANDLE,
+                            std::shared_ptr<std::promise<void>> promise = nullptr,
+                            std::optional<DeviceOpWaitable> waitable = std::nullopt);
     struct PollFunction {
         OpPollingFunction func;
         std::chrono::time_point<std::chrono::system_clock> timepoint;
+        VkFence fence = VK_NULL_HANDLE;
+        std::shared_ptr<std::promise<void>> promise;
+        std::optional<DeviceOpWaitable> waitable;
     };
     std::mutex mPollFunctionsMutex;
     std::deque<PollFunction> mPollFunctions GUARDED_BY(mPollFunctionsMutex);
@@ -88,6 +106,10 @@ class DeviceOpTracker {
         std::variant<VkFence, VkSemaphore> obj;
         std::chrono::time_point<std::chrono::system_clock> timepoint;
     };
+    bool hasPendingOpForFenceLocked(VkFence fence) const REQUIRES(mPollFunctionsMutex);
+    bool isPendingGarbageLocked(const PendingGarbage& pendingGarbage) const
+        REQUIRES(mPollFunctionsMutex);
+
     std::mutex mPendingGarbageMutex;
     std::deque<PendingGarbage> mPendingGarbage GUARDED_BY(mPendingGarbageMutex);
 };
@@ -119,10 +141,13 @@ class DeviceOpBuilder {
     // due to errors.
     void OnQueueSubmissionAborted(VkFence fence);
 
+    std::weak_ptr<void> GetCreatedFenceLifetime() const { return mCreatedFenceLifetime; }
+
    private:
     DeviceOpTracker& mTracker;
 
     std::optional<VkFence> mCreatedFence;
+    std::shared_ptr<void> mCreatedFenceLifetime;
     std::optional<VkFence> mSubmittedFence;
 };
 

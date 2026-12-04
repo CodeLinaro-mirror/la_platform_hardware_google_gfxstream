@@ -592,6 +592,35 @@ TEST_F(VkMemoryAllocationHelperTest, HostVisibleExternalBlobChainsExportAllocate
     });
 }
 
+TEST_F(VkMemoryAllocationHelperTest, HostVisibleExternalBlobDoesNotExportDmaBufInAndroidAhbMode) {
+    mFeatures.ExternalBlob.setEnabled(true);
+    RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
+    mHelper.externalMemoryMode = ExternalMemory::Mode::AndroidAHB;
+    mHelper.defaultExternalMemoryHandleType =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    mHelper.supportsDmaBuf = true;
+    mAllocInputs.deviceHasDmaBufExt = true;
+
+    const VkMemoryAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 2,
+    };
+
+    VkMemoryAllocationPlan plan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &plan), Eq(VK_SUCCESS));
+
+    EXPECT_THAT(plan.kind(), Eq(MemoryAllocationKind::kHostVisibleExternalBlob));
+    plan.WithVkMemoryAllocateInfo([&](const VkMemoryAllocateInfo& hostAllocInfo) {
+        const auto* exportInfo = vk_find_struct<VkExportMemoryAllocateInfo>(&hostAllocInfo);
+        ASSERT_THAT(exportInfo, NotNull());
+        EXPECT_THAT(exportInfo->handleTypes,
+                    Eq(static_cast<VkExternalMemoryHandleTypeFlags>(
+                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)));
+    });
+}
+
 TEST_F(VkMemoryAllocationHelperTest,
        HostVisibleExternalBlobMapsWhenDeviceUsesAstcCpuDecompression) {
     mFeatures.ExternalBlob.setEnabled(true);
@@ -1220,6 +1249,7 @@ TEST_F(VkMemoryAllocationHelperTest,
        ExecuteHostVisibleSharedMemorySystemBlobAllocatesAndMapsSharedMemory) {
     mFeatures.SystemBlob.setEnabled(true);
     RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
+    mHelper.supportsExternalMemoryHostProperties = true;
 
     const VkMemoryAllocateInfo allocInfo = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -1229,14 +1259,19 @@ TEST_F(VkMemoryAllocationHelperTest,
     };
 
     FakeExternalMemoryProvider backend;
+    backend.memoryHostPointerTypeBits = (1u << 2);
+
     VkMemoryAllocationPlan plan;
     ASSERT_THAT(SelectStrategyFor(&allocInfo, &plan), Eq(VK_SUCCESS));
     ASSERT_THAT(mHelper.executeStrategy(mAllocInputs, &backend, &plan), Eq(VK_SUCCESS));
 
     EXPECT_THAT(plan.backing, VariantWith<gfxstream::base::SharedMemory>(_));
     EXPECT_THAT(plan.preMappedHostPtr, NotNull());
+    EXPECT_THAT(plan.hostMemoryInfo.index, Eq(2u));
+    EXPECT_THAT(plan.computeCaching(), Eq(static_cast<uint32_t>(MAP_CACHE_CACHED)));
 
     plan.WithVkMemoryAllocateInfo([&](const VkMemoryAllocateInfo& hostAllocInfo) {
+        EXPECT_THAT(hostAllocInfo.memoryTypeIndex, Eq(2u));
         const auto* importHostPtr =
             vk_find_struct<VkImportMemoryHostPointerInfoEXT>(&hostAllocInfo);
         ASSERT_THAT(importHostPtr, NotNull());
@@ -1244,6 +1279,29 @@ TEST_F(VkMemoryAllocationHelperTest,
                     Eq(VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT));
         EXPECT_THAT(importHostPtr->pHostPointer, Eq(plan.preMappedHostPtr));
     });
+}
+
+TEST_F(VkMemoryAllocationHelperTest,
+       ExecuteHostVisibleSharedMemorySystemBlobPropagatesHostPointerPropertiesError) {
+    mFeatures.SystemBlob.setEnabled(true);
+    RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
+    mHelper.supportsExternalMemoryHostProperties = true;
+
+    const VkMemoryAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 1,
+    };
+
+    FakeExternalMemoryProvider backend;
+    backend.memoryHostPointerTypeBits = (1u << 2);
+    backend.memoryHostPointerPropertiesResult = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+    VkMemoryAllocationPlan failPlan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &failPlan), Eq(VK_SUCCESS));
+    EXPECT_THAT(mHelper.executeStrategy(mAllocInputs, &backend, &failPlan),
+                Eq(VK_ERROR_INVALID_EXTERNAL_HANDLE));
 }
 
 TEST_F(VkMemoryAllocationHelperTest,
@@ -1721,6 +1779,84 @@ TEST_F(VkMemoryAllocationHelperTest, ImportColorBufferAndroidAhbSkipsHostMapAfte
     EXPECT_THAT(plan.kind(), Eq(MemoryAllocationKind::kImportColorBuffer));
     EXPECT_THAT(plan.isHostVisible(), IsTrue());
     EXPECT_THAT(plan.shouldMapAfterAlloc, IsFalse());
+}
+
+TEST_F(VkMemoryAllocationHelperTest,
+       ComputeCachingUsesCachedModeForSystemBlobOnUncachedHostType) {
+    mFeatures.SystemBlob.setEnabled(true);
+    RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
+
+    const VkMemoryAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 1,
+    };
+    VkMemoryAllocationPlan plan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &plan), Eq(VK_SUCCESS));
+    EXPECT_THAT(plan.kind(), Eq(MemoryAllocationKind::kHostVisibleSharedMemory));
+    EXPECT_THAT(plan.computeCaching(), Eq(static_cast<uint32_t>(MAP_CACHE_CACHED)));
+}
+
+#if defined(__linux__)
+TEST_F(VkMemoryAllocationHelperTest,
+       ComputeCachingPreservesWriteCombineForUdmabufOnUncachedHostType) {
+    mFeatures.VulkanAllocateHostVisibleAsUdmabuf.setEnabled(true);
+    RebuildMemoryPropertiesHelper(/*hostColorBufferMemoryTypeIndex=*/0);
+    mHelper.supportsDmaBuf = true;
+    mAllocInputs.deviceHasDmaBufExt = true;
+
+    const VkMemoryAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .allocationSize = 4096,
+        .memoryTypeIndex = 1,
+    };
+    VkMemoryAllocationPlan plan;
+    ASSERT_THAT(SelectStrategyFor(&allocInfo, &plan), Eq(VK_SUCCESS));
+    EXPECT_THAT(plan.kind(), Eq(MemoryAllocationKind::kHostVisibleSharedMemory));
+    EXPECT_THAT(plan.computeCaching(), Eq(static_cast<uint32_t>(MAP_CACHE_WC)));
+}
+#endif
+
+TEST(FindValidMemoryTypeIndexTest, SelectsExactMatchFallbackAndNullopt) {
+    VkPhysicalDeviceMemoryProperties memProps = {};
+    memProps.memoryTypeCount = 4;
+    memProps.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    memProps.memoryTypes[1].propertyFlags =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    memProps.memoryTypes[2].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    memProps.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+    // Exact match returns immediately even when later types also match the property mask.
+    EXPECT_EQ(
+        vk_util::findValidMemoryTypeIndex(memProps, 0b1111, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        0u);
+
+    // Without an exact match, falls back to the last type overlapping the requested flags.
+    EXPECT_EQ(
+        vk_util::findValidMemoryTypeIndex(memProps, 0b1110, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        1u);
+
+    // Zero property mask accepts any allowed bit.
+    EXPECT_EQ(vk_util::findValidMemoryTypeIndex(memProps, 0b0100, 0), 2u);
+
+    // Returns std::nullopt instead of aborting when no allowed bit matches.
+    EXPECT_EQ(
+        vk_util::findValidMemoryTypeIndex(memProps, 0b0000, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        std::nullopt);
+    EXPECT_EQ(
+        vk_util::findValidMemoryTypeIndex(memProps, 0b0001, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+        std::nullopt);
+
+    // Clamps memoryTypeCount to VK_MAX_MEMORY_TYPES instead of shifting past 31 bits.
+    memProps.memoryTypeCount = VK_MAX_MEMORY_TYPES + 10;
+    EXPECT_EQ(
+        vk_util::findValidMemoryTypeIndex(memProps, 0b0001, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        0u);
 }
 
 }  // namespace
