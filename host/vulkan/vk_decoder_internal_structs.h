@@ -22,6 +22,7 @@
 
 #include <stdlib.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -92,9 +93,10 @@ class ExternalFencePool {
     // Returns a reusable fence from the pool matching `pCreateInfo`, skipping fences for which
     // `canReuse` returns false. If `onBeforeReuse` is provided, it is invoked after removing the
     // fence from the pool and before resetting it.
-    VkFence pop(const VkFenceCreateInfo* pCreateInfo,
-                const std::function<bool(VkFence)>& canReuse = nullptr,
-                const std::function<void(VkFence)>& onBeforeReuse = nullptr) {
+    VkResult pop(const VkFenceCreateInfo* pCreateInfo, VkFence* outFence,
+                 const std::function<bool(VkFence)>& canReuse = nullptr,
+                 const std::function<void(VkFence)>& onBeforeReuse = nullptr) {
+        *outFence = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         bool needsReset = false;
         const bool wantSignaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
@@ -108,6 +110,7 @@ class ExternalFencePool {
                 });
             }
             if (it == mPool.end()) {
+                VkResult error = VK_SUCCESS;
                 it = std::find_if(mPool.begin(), mPool.end(), [&](const PooledFence& entry) {
                     if (entry.state != PooledFenceState::kPendingOrSignaled) {
                         return false;
@@ -118,7 +121,8 @@ class ExternalFencePool {
                     VkResult status = m_vk->vkGetFenceStatus(mDevice, entry.fence);
                     if (status != VK_SUCCESS) {
                         if (status != VK_NOT_READY) {
-                            VK_CHECK(status);
+                            error = status;
+                            return true;
                         }
 
                         // Status is valid, but fence is not yet signaled
@@ -126,10 +130,13 @@ class ExternalFencePool {
                     }
                     return true;
                 });
+                if (error != VK_SUCCESS) {
+                    return error;
+                }
                 needsReset = !wantSignaled;
             }
             if (it == mPool.end()) {
-                return VK_NULL_HANDLE;
+                return VK_SUCCESS;
             }
 
             fence = it->fence;
@@ -141,10 +148,15 @@ class ExternalFencePool {
         }
 
         if (needsReset) {
-            VK_CHECK(m_vk->vkResetFences(mDevice, 1, &fence));
+            VkResult res = m_vk->vkResetFences(mDevice, 1, &fence);
+            if (res != VK_SUCCESS) {
+                add(fence, PooledFenceState::kPendingOrSignaled);
+                return res;
+            }
         }
 
-        return fence;
+        *outFence = fence;
+        return VK_SUCCESS;
     }
 
     bool remove(VkFence fence) {
@@ -282,6 +294,7 @@ struct AsyncDeviceWaitState {
     std::condition_variable cv;
     uint32_t activeOps = 0;
     bool closing = false;
+    std::atomic<bool> deviceLost{false};
 };
 
 struct DeviceInfo {
@@ -560,6 +573,7 @@ struct FenceInfo {
         kWaitable,      // A submission is made, or created as signaled
         kWaiting,       // Fence waitable status is acknowledged
         kDestroyed,     // Owning device is being destroyed
+        kDeviceLost,    // Owning device became lost
     };
 
     // Shared with waiters, so that they can wait for the fence to become waitable without
@@ -574,26 +588,57 @@ struct FenceInfo {
             return state == State::kDestroyed;
         }
 
-        // Blocks until `state` leaves `kNotWaitable` (or `startTime + timeoutNs` elapses).
+        bool isDeviceLost() const {
+            std::lock_guard<std::mutex> lock(mutex);
+            return state == State::kDeviceLost;
+        }
+
+        // Blocks until `state` leaves `kNotWaitable` (or `startTime + timeoutNs` elapses), or
+        // `shouldStop` returns true (polled at most every 100 ms with no lock held).
         // Transitions `kWaitable` to `kWaiting` and returns the observed state, or `kNotWaitable`
         // on timeout.
         State waitUntilWaitable(std::chrono::steady_clock::time_point startTime,
-                                uint64_t timeoutNs) {
-            std::unique_lock<std::mutex> lock(mutex);
-            auto isReady = [this] { return state != State::kNotWaitable; };
-            const auto maxTimeout = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::time_point::max() - startTime);
-            if (timeoutNs >= static_cast<uint64_t>(maxTimeout.count())) {
-                cv.wait(lock, isReady);
-            } else if (!cv.wait_until(lock, startTime + std::chrono::nanoseconds(timeoutNs),
-                                      isReady)) {
-                return State::kNotWaitable;
+                                uint64_t timeoutNs,
+                                const std::function<bool()>& shouldStop = nullptr) {
+            constexpr uint64_t kMaxWaitSliceNs = 100ULL * 1000ULL * 1000ULL;
+            while (true) {
+                if (shouldStop && shouldStop()) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    return state;
+                }
+                uint64_t waitSliceNs = kMaxWaitSliceNs;
+                bool timedOutAfterSlice = false;
+                if (timeoutNs != UINT64_MAX) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const uint64_t elapsedNs =
+                        now > startTime
+                            ? static_cast<uint64_t>(
+                                  std::chrono::duration_cast<std::chrono::nanoseconds>(now -
+                                                                                       startTime)
+                                      .count())
+                            : 0;
+                    const uint64_t remainingNs =
+                        (timeoutNs > elapsedNs) ? (timeoutNs - elapsedNs) : 0;
+                    if (remainingNs <= waitSliceNs) {
+                        waitSliceNs = remainingNs;
+                        timedOutAfterSlice = true;
+                    }
+                }
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    auto isReady = [this] { return state != State::kNotWaitable; };
+                    if (cv.wait_for(lock, std::chrono::nanoseconds(waitSliceNs), isReady)) {
+                        if (state == State::kDestroyed || state == State::kDeviceLost) {
+                            return state;
+                        }
+                        state = State::kWaiting;
+                        return State::kWaiting;
+                    }
+                }
+                if (timedOutAfterSlice) {
+                    return State::kNotWaitable;
+                }
             }
-            if (state == State::kDestroyed) {
-                return State::kDestroyed;
-            }
-            state = State::kWaiting;
-            return State::kWaiting;
         }
     };
     std::shared_ptr<WaitState> waitState = std::make_shared<WaitState>();
@@ -607,6 +652,9 @@ struct FenceInfo {
         {
             std::lock_guard<std::mutex> lock(waitState->mutex);
             if (waitState->state == State::kDestroyed) {
+                return;
+            }
+            if (waitState->state == State::kDeviceLost && state != State::kDestroyed) {
                 return;
             }
             waitState->state = state;

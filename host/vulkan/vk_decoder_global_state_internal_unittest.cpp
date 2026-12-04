@@ -569,7 +569,10 @@ struct VkDecoderGlobalStateInternalTestPeer {
                 .flags = 0,
             };
             std::lock_guard<std::mutex> lock(impl.mMutex);
-            return impl.mDeviceInfo[unboxedDevice].externalFencePool->pop(&createInfo);
+            VkFence fence = VK_NULL_HANDLE;
+            EXPECT_EQ(VK_SUCCESS,
+                      impl.mDeviceInfo[unboxedDevice].externalFencePool->pop(&createInfo, &fence));
+            return fence;
         }
 
         std::vector<VkFence> popAllExternalFences(VkDevice unboxedDevice) {
