@@ -59,6 +59,11 @@ VG_EXPORT void gfxstream_backend_setup_window(void* native_window_handle, int32_
                                               int32_t window_height, int32_t fb_width,
                                               int32_t fb_height);
 
+VG_EXPORT void gfxstream_backend_set_screen_mask(int width, int height, const uint8_t* rgbaData);
+
+VG_EXPORT void gfxstream_backend_set_screen_background(int width, int height,
+                                                       const uint8_t* rgbaData);
+
 VG_EXPORT void stream_renderer_flush(uint32_t res_handle);
 
 VG_EXPORT void* stream_renderer_platform_create_shared_egl_context(void);
@@ -111,6 +116,13 @@ struct stream_renderer_import_data {
 VG_EXPORT int stream_renderer_import_resource(
     uint32_t res_handle, const struct stream_renderer_handle* import_handle,
     const struct stream_renderer_import_data* import_data);
+
+// Exports the host sync object (e.g. a sync file) attached to |fence_id|, which must have been
+// created with STREAM_RENDERER_FLAG_FENCE_SHAREABLE right after the guest acquired a sync object
+// with GFXSTREAM_ACQUIRE_SYNC. Each fence can be exported once, and the caller takes ownership of
+// handle->os_handle. Returns 0 on success, or -EINVAL if |fence_id| has no exportable sync object.
+VG_EXPORT int stream_renderer_export_fence(uint64_t fence_id,
+                                           struct stream_renderer_handle* handle);
 
 struct GfxstreamMetrics {
     uint32_t render_thread_count;

@@ -32,6 +32,9 @@
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/hardware_buffer.h>
+#endif
 
 #include "frame_buffer.h"
 #include "gfxstream/host/address_space_operations.h"
@@ -484,6 +487,14 @@ int VirtioGpuFrontend::importResource(uint32_t res_handle,
                 close(static_cast<int>(import_handle->os_handle));
             }
 #endif
+#if defined(__ANDROID__)
+            if (import_handle->handle_type == STREAM_HANDLE_TYPE_PLATFORM_AHB &&
+                reinterpret_cast<void*>(static_cast<uintptr_t>(import_handle->os_handle)) !=
+                    nullptr) {
+                AHardwareBuffer_release(static_cast<AHardwareBuffer*>(
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(import_handle->os_handle))));
+            }
+#endif
             return 0;
         }
         auto resourceOpt = VirtioGpuResource::Create(res_handle, import_handle, import_data);
@@ -695,6 +706,11 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
             capset->hasTraceAsyncCommand = 1;
             capset->hasSetMetadataCommand = 1;
             capset->hasGuestCapabilities = 1;
+            // Reply-less resets are not snapshot-recorded, so keep the synchronous path
+            // when snapshots are enabled.
+            if (!mFeatures.VulkanSnapshots.enabled()) {
+                capset->hasAsyncResets = 1;
+            }
 
             break;
         }
@@ -1027,6 +1043,11 @@ int VirtioGpuFrontend::snapshotRenderer(const char* directory) {
     const std::filesystem::path snapshotPath = snapshotDirectory / kSnapshotBasenameRenderer;
 
     StdioStream stream(fopen(snapshotPath.string().c_str(), "wb"), StdioStream::kOwner);
+    if (!stream.get()) {
+        GFXSTREAM_ERROR("Failed to save snapshot: failed to open %s.",
+                        snapshotPath.string().c_str());
+        return -EIO;
+    }
 
     if (!mRenderer) {
         GFXSTREAM_ERROR("Failed to snapshot renderer: renderer not available.");
@@ -1092,6 +1113,11 @@ int VirtioGpuFrontend::snapshotAsg(const char* directory) {
     const std::filesystem::path snapshotPath = snapshotDirectory / kSnapshotBasenameAsg;
 
     StdioStream stream(fopen(snapshotPath.string().c_str(), "wb"), StdioStream::kOwner);
+    if (!stream.get()) {
+        GFXSTREAM_ERROR("Failed to save snapshot: failed to open %s.",
+                        snapshotPath.string().c_str());
+        return -EIO;
+    }
 
     int ret = gfxstream_address_space_save_memory_state(&stream);
     if (ret) {
@@ -1112,12 +1138,37 @@ int VirtioGpuFrontend::snapshot(const char* directory) {
         GFXSTREAM_ERROR("Failed to save snapshot: failed to pause renderer pre-save.");
         return -ETIMEDOUT;
     }
+    // Pause and wait for all ASG render threads before snapshotting the
+    // renderer (FrameBuffer) and frontend (RingBlob), so neither reads live
+    // GL state or RingBlob memory while an ASG RenderThread is still decoding
+    // or committing replies into context.buffer.
+    int ret = gfxstream_address_space_pre_save();
+    if (ret) {
+        GFXSTREAM_ERROR("Failed to save snapshot: failed to pre-save ASG device.");
+        mRenderer->resumeAll();
+        return ret;
+    }
     struct ScopedResume {
         RendererPtr& renderer;
-        ~ScopedResume() { renderer->resumeAll(); }
+        bool active = true;
+        int finish() {
+            if (!active) {
+                return 0;
+            }
+            active = false;
+            int postSaveRet = gfxstream_address_space_post_save();
+            renderer->resumeAll();
+            if (postSaveRet) {
+                GFXSTREAM_ERROR("Failed to save snapshot: failed to post-save ASG device.");
+            }
+            return postSaveRet;
+        }
+        ~ScopedResume() {
+            finish();
+        }
     } scopedResume{mRenderer};
 
-    int ret = snapshotRenderer(directory);
+    ret = snapshotRenderer(directory);
     if (ret) {
         GFXSTREAM_ERROR("Failed to save snapshot: failed to snapshot renderer.");
         return ret;
@@ -1132,6 +1183,11 @@ int VirtioGpuFrontend::snapshot(const char* directory) {
     ret = snapshotAsg(directory);
     if (ret) {
         GFXSTREAM_ERROR("Failed to save snapshot: failed to snapshot ASG device.");
+        return ret;
+    }
+
+    ret = scopedResume.finish();
+    if (ret) {
         return ret;
     }
 
