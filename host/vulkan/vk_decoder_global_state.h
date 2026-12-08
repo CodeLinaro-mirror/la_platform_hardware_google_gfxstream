@@ -1179,11 +1179,6 @@ class VkDecoderGlobalState {
    private:
     class Impl;
     std::unique_ptr<Impl> mImpl;
-    // Temporary friend for studio-only vk_decoder_global_state_internal_unittest.cpp.
-    friend struct VkDecoderGlobalStateInternalTestPeer;
-    // Temporary hook for studio-only vk_decoder_global_state_internal_unittest.cpp: wraps an
-    // Impl built by the test peer, for tests of code that looks the state up with get().
-    explicit VkDecoderGlobalState(std::unique_ptr<Impl> impl);
 };
 
 }  // namespace vk
