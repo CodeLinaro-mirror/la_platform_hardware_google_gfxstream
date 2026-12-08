@@ -5660,7 +5660,10 @@ class VkDecoderGlobalState::Impl {
             fenceInfo.recycleWhenExportWaitsDone = false;
             fenceInfo.latestUse.reset();
 
-            if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT) {
+            if (auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+                deviceInfo && isWaitStateDeviceLost(deviceInfo->asyncWaitState)) {
+                fenceInfo.setState(FenceInfo::State::kDeviceLost);
+            } else if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT) {
                 fenceInfo.setState(FenceInfo::State::kWaitable);
             } else {
                 fenceInfo.setState(FenceInfo::State::kNotWaitable);

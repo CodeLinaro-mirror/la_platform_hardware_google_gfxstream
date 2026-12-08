@@ -4583,6 +4583,73 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, UnsubmittedFenceWithPendingWaitNotRe
     destroyFence(boxedFence3);
 }
 
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, StepPollingSyncFdWaitExitsOnDeviceLost) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence exportedFence = unbox_VkFence(boxedFence);
+    markFenceSubmitted(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
+    ASSERT_EQ(exportedFence, syncFdFence.fence);
+
+    std::atomic<bool> enteredDriverWait{false};
+    setFakeWaitHook([&](VkFence) {
+        enteredDriverWait = true;
+        return VK_TIMEOUT;
+    });
+
+    std::promise<VkResult> waitResultPromise;
+    std::future<VkResult> waitResult = waitResultPromise.get_future();
+    std::thread waiter([&] {
+        waitResultPromise.set_value(waitForSyncFdFence(syncFdFence, 30 * kWaitTimeoutNs));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!enteredDriverWait.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(enteredDriverWait.load());
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    deviceVk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        return VK_ERROR_DEVICE_LOST;
+    };
+    VkSubmitInfo submitInfo = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 1,
+                                       &submitInfo, VK_NULL_HANDLE));
+
+    ASSERT_EQ(std::future_status::ready, waitResult.wait_for(std::chrono::seconds(5)));
+    waiter.join();
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST, waitResult.get());
+
+    destroyFence(boxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitForSyncFdFenceDriverDeviceLostMarksDevice) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/true);
+    const VkFence exportedFence = unbox_VkFence(boxedFence);
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
+    ASSERT_EQ(exportedFence, syncFdFence.fence);
+
+    setFakeWaitHook([](VkFence) { return VK_ERROR_DEVICE_LOST; });
+
+    static std::atomic<int> sStatusCalls{0};
+    sStatusCalls.store(0);
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    deviceVk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult {
+        sStatusCalls.fetch_add(1);
+        return VK_NOT_READY;
+    };
+
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST, waitWithDeadline(syncFdFence, kWaitTimeoutNs));
+    EXPECT_EQ(VK_ERROR_DEVICE_LOST,
+              mState->on_vkGetFenceStatus(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                          exportedFence));
+    EXPECT_EQ(0, sStatusCalls.load());
+
+    destroyFence(boxedFence);
+}
+
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, RecycledFenceViaCreateIsNotPolledAfterDeviceDestroy) {
     Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
     const VkFence recycledFence = unbox_VkFence(boxedFence);
