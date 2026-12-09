@@ -74,6 +74,10 @@ class VkDecoderGlobalState {
     // Note: currently not thread-safe
     static VkDecoderGlobalState* get();
 
+    // Like get(), but returns nullptr instead of aborting when Vulkan emulation
+    // was never initialized.
+    static VkDecoderGlobalState* tryGet();
+
     // For testing only - destroys the global instance of VkDecoderGlobalState.
     static void reset();
 
@@ -1153,9 +1157,10 @@ class VkDecoderGlobalState {
     LIST_TRANSFORMED_TYPES(DEFINE_TRANSFORMED_TYPE_PROTOTYPE)
 
    private:
-    friend struct VkDecoderGlobalStateTestPeer;
     class Impl;
     std::unique_ptr<Impl> mImpl;
+    // Temporary friend for studio-only vk_decoder_global_state_internal_unittest.cpp.
+    friend struct VkDecoderGlobalStateInternalTestPeer;
 };
 
 }  // namespace vk

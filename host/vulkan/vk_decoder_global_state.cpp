@@ -18,7 +18,7 @@
 #endif
 
 #ifdef __ANDROID__
-#include <vndk/hardware_buffer.h>
+#include <android/hardware_buffer.h>
 #endif
 
 #ifdef __APPLE__
@@ -135,7 +135,7 @@ void validateNewHandleInfoEntry(const std::unordered_map<T, K>& vkObjectMap, con
     }
 }
 
-bool isValidImageLayoutForSnapshot(uint32_t layout) {
+static bool isValidImageLayoutForSnapshot(uint32_t layout) {
     // TODO(b/535587757): some of these don't make sense in snapshot (e.g. undefined).
     // For the layouts that don't make sense, we should skip or transition before saving.
     switch (layout) {
@@ -175,8 +175,8 @@ bool isValidImageLayoutForSnapshot(uint32_t layout) {
     }
 }
 
-VK_EXT_SYNC_HANDLE dupExternalSync(VK_EXT_SYNC_HANDLE h) {
 #ifdef _WIN32
+static VK_EXT_SYNC_HANDLE dupExternalSync(VK_EXT_SYNC_HANDLE h) {
     auto myProcessHandle = GetCurrentProcess();
     VK_EXT_SYNC_HANDLE res;
     DuplicateHandle(myProcessHandle, h,     // source process and handle
@@ -184,10 +184,8 @@ VK_EXT_SYNC_HANDLE dupExternalSync(VK_EXT_SYNC_HANDLE h) {
                     0 /* desired access (ignored) */, true /* inherit */,
                     DUPLICATE_SAME_ACCESS /* same access option */);
     return res;
-#else
-    return dup(h);
-#endif
 }
+#endif
 
 // A list of device extensions that should not be passed to the host driver.
 // These will mainly include Vulkan features that we emulate ourselves.
@@ -208,6 +206,12 @@ static constexpr const char* const kEmulatedDeviceExtensions[] = {
 #if defined(__QNX__)
     VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
     VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+#endif
+#if defined(__ANDROID__)
+    // Hidden from the guest in AndroidAHB mode, but guest drivers such as Mesa may still request
+    // it, which fails device creation if the host driver does not support it. It is enabled on the
+    // host anyway if the host driver supports it (see filteredDeviceExtensionNames()).
+    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
 #endif
 };
 
@@ -328,10 +332,6 @@ DescriptorUpdateTemplateInfo calcLinearizedDescriptorUpdateTemplateInfo(
 
 class VkDecoderGlobalState::Impl {
    public:
-    friend struct VkDecoderGlobalStateTestPeer;
-
-    Impl() : m_vk(vkDispatch()), m_vkEmulation(nullptr) {}
-
     Impl(VkEmulation* emulation)
         : m_vk(emulation && emulation->getGlobalVkDispatch() ? emulation->getGlobalVkDispatch()
                                                              : vkDispatch()) {
@@ -432,7 +432,9 @@ class VkDecoderGlobalState::Impl {
 
     bool vkCleanupEnabled() const { return mVkCleanupEnabled; }
 
-    const gfxstream::host::FeatureSet& getFeatures() const { return m_vkEmulation->getFeatures(); }
+    const gfxstream::host::FeatureSet& getFeatures() const {
+        return m_vkEmulation ? m_vkEmulation->getFeatures() : mTestFeatures;
+    }
 
     void loadEvents(gfxstream::Stream* stream) REQUIRES(mMutex) {
         const uint32_t sz = stream->getBe32();
@@ -2126,6 +2128,17 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
+#if defined(__APPLE__)
+        // TODO(b/589726678): Emulated VK_EXT_primitive_topology_list_restart on
+        // KosmicKrisp causes GPU stalls and progress timeouts (b/586468030).
+        if (auto* listRestartFeatures =
+                vk_find_struct<VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>(
+                    pFeatures)) {
+            listRestartFeatures->primitiveTopologyListRestart = VK_FALSE;
+            listRestartFeatures->primitiveTopologyPatchListRestart = VK_FALSE;
+        }
+#endif
+
         // Host image copies need the guest to send the memory referenced by pHostPointer in
         // VkHostPointerResolveGOOGLE. Older guests send guest addresses instead, so hide the
         // feature from them regardless of BypassVulkanDeviceFeatureOverrides.
@@ -2656,6 +2669,12 @@ class VkDecoderGlobalState::Impl {
         if (m_vkEmulation->isShaderFloatControls2Disabled()) {
             allowedDeviceExtensions.erase(VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
         }
+
+#if defined(__APPLE__)
+        // TODO(b/589726678): Emulated VK_EXT_primitive_topology_list_restart on
+        // KosmicKrisp causes GPU stalls and progress timeouts (b/586468030).
+        allowedDeviceExtensions.erase(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
+#endif
 
         properties.erase(
             std::remove_if(properties.begin(), properties.end(),
@@ -4189,6 +4208,7 @@ class VkDecoderGlobalState::Impl {
         // Enable transfer source and destination usage flags for snapshotting when
         // supported by the driver. It is required for some implementations that don't
         // enable these flags by default.
+        const VkImageUsageFlags preSnapshotUsage = pCreateInfo->usage;
         VkImageCreateInfo snapshotCreateInfo;
         if (canAddSnapshotTransferUsageLocked(*deviceInfo, pCreateInfo)) {
             snapshotCreateInfo = withSnapshotTransferUsage(pool, *pCreateInfo);
@@ -4245,6 +4265,7 @@ class VkDecoderGlobalState::Impl {
         imageInfo.device = device;
         imageInfo.compressInfo = std::move(cmpInfo);
         imageInfo.imageCreateInfoShallow = vk_make_orphan_copy(*pCreateInfo);
+        imageInfo.preSnapshotUsage = preSnapshotUsage;
         imageInfo.layout = pCreateInfo->initialLayout;
         imageInfo.anbInfo = std::move(anbInfo);
         if (const auto* extMemCreateInfo =
@@ -4465,7 +4486,8 @@ class VkDecoderGlobalState::Impl {
     bool needsShadowImageBindLocked(VulkanDispatch* vk, VkDevice device,
                                     const MemoryInfo* memoryInfo, VkImage image,
                                     const ImageInfo* imageInfo) REQUIRES(mMutex) {
-        if (!memoryInfo->boundColorBuffer.has_value()) {
+        if (!memoryInfo->boundColorBuffer.has_value() || imageInfo->compressInfo != nullptr ||
+            imageInfo->anbInfo != nullptr) {
             return false;
         }
 
@@ -4502,18 +4524,20 @@ class VkDecoderGlobalState::Impl {
                                       const MemoryInfo* memoryInfo, VkImage* image,
                                       ImageInfo** imageInfo, VkDeviceMemory memory,
                                       VkDeviceSize memoryOffset) REQUIRES(mMutex) {
-        VkExternalMemoryHandleTypeFlags externalHandleTypes =
-            (*imageInfo)->externalHandleTypes |
-            static_cast<VkExternalMemoryHandleTypeFlags>(
+        VkExternalMemoryHandleTypeFlags externalHandleTypes = (*imageInfo)->externalHandleTypes;
+        if (m_vkEmulation) {
+            externalHandleTypes |= static_cast<VkExternalMemoryHandleTypeFlags>(
                 m_vkEmulation->getDefaultExternalMemoryHandleType());
-        if (m_vkEmulation->supportsDmaBuf()) {
-            externalHandleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-        }
-        if (memoryInfo->boundColorBuffer.has_value()) {
-            auto cbInfoOpt = m_vkEmulation->getColorBufferInfo(*memoryInfo->boundColorBuffer);
-            if (cbInfoOpt && cbInfoOpt->memory.handleInfo &&
-                cbInfoOpt->memory.handleInfo->streamHandleType == STREAM_HANDLE_TYPE_MEM_DMABUF) {
+            if (m_vkEmulation->supportsDmaBuf()) {
                 externalHandleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            }
+            if (memoryInfo->boundColorBuffer.has_value()) {
+                auto cbInfoOpt = m_vkEmulation->getColorBufferInfo(*memoryInfo->boundColorBuffer);
+                if (cbInfoOpt && cbInfoOpt->memory.handleInfo &&
+                    cbInfoOpt->memory.handleInfo->streamHandleType ==
+                        STREAM_HANDLE_TYPE_MEM_DMABUF) {
+                    externalHandleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                }
             }
         }
 
@@ -4526,8 +4550,12 @@ class VkDecoderGlobalState::Impl {
                                   ? dispatch_VkInstance(instanceInfo->boxed)
                                   : m_vk;
 
+        // ColorBuffer-backed images skip saveImageContent() during snapshot save, so omit any
+        // snapshot transfer usage flags that were injected only for VK_IMAGE_TILING_OPTIMAL.
+        const VkImageUsageFlags replacementUsage =
+            (*imageInfo)->preSnapshotUsage.value_or((*imageInfo)->imageCreateInfoShallow.usage);
         const bool guestSuppliedImageHasColorAttachmentUsage =
-            ((*imageInfo)->imageCreateInfoShallow.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+            (replacementUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
         VkFormatProperties formatProps = {};
         if (ivk && ivk->vkGetPhysicalDeviceFormatProperties) {
             ivk->vkGetPhysicalDeviceFormatProperties(deviceInfo->physicalDevice,
@@ -4537,7 +4565,7 @@ class VkDecoderGlobalState::Impl {
         const bool hostSupportsLinearColorAttachment =
             (formatProps.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
         const bool canReplaceWithLinearImage =
-            !snapshotsEnabled() &&
+            (*imageInfo)->compressInfo == nullptr && (*imageInfo)->anbInfo == nullptr &&
             (*imageInfo)->imageCreateInfoShallow.imageType == VK_IMAGE_TYPE_2D &&
             (*imageInfo)->imageCreateInfoShallow.mipLevels == 1 &&
             (*imageInfo)->imageCreateInfoShallow.arrayLayers == 1 &&
@@ -4552,6 +4580,7 @@ class VkDecoderGlobalState::Impl {
             VkImageCreateInfo linearCi = (*imageInfo)->imageCreateInfoShallow;
             linearCi.pNext = &extImageCi;
             linearCi.tiling = VK_IMAGE_TILING_LINEAR;
+            linearCi.usage = replacementUsage;
 
             VkImage replacementImage = VK_NULL_HANDLE;
             if (vk->vkCreateImage(device, &linearCi, nullptr, &replacementImage) == VK_SUCCESS) {
@@ -4571,6 +4600,7 @@ class VkDecoderGlobalState::Impl {
                     }
                     ImageInfo movedInfo = std::move(**imageInfo);
                     movedInfo.imageCreateInfoShallow.tiling = VK_IMAGE_TILING_LINEAR;
+                    movedInfo.imageCreateInfoShallow.usage = replacementUsage;
                     movedInfo.memoryState = ImageInfo::NormalImageMemory{.memory = memory};
                     vk->vkDestroyImage(device, *image, nullptr);
                     mImageInfo.erase(*image);
@@ -5453,6 +5483,7 @@ class VkDecoderGlobalState::Impl {
                 continue;
             }
             Boxed<VkFence> boxed_fence = fenceInfoIt->second.boxed;
+            const auto poolState = pooledFenceState(fenceInfoIt->second);
 
             VkFence replacement = deviceInfo->externalFencePool->pop(
                 &createInfo, [this](VkFence pooled) { return canRecycleExternalFence(pooled); });
@@ -5474,7 +5505,7 @@ class VkDecoderGlobalState::Impl {
             replacementInfo.external = true;
             replacementInfo.setState(FenceInfo::State::kNotWaitable);
 
-            deviceInfo->externalFencePool->add(fence);
+            deviceInfo->externalFencePool->add(fence, poolState);
         }
 
         return VK_SUCCESS;
@@ -5899,7 +5930,7 @@ class VkDecoderGlobalState::Impl {
                 if (boxed) {
                     set_boxed_non_dispatchable_VkFence(boxed, VK_NULL_HANDLE);
                 }
-                deviceInfo.externalFencePool->add(fence);
+                deviceInfo.externalFencePool->add(fence, pooledFenceState(fenceInfo));
                 return DestroyFenceStatus::kRecycled;
             }
             if (!boxed) {
@@ -8016,7 +8047,7 @@ class VkDecoderGlobalState::Impl {
 
     template <typename BarrierType>
     bool needsImageLayoutAdjustment(uint32_t count, const BarrierType* barriers) {
-        if (!m_vkEmulation->needsImageLayoutAdjustment()) {
+        if (!m_vkEmulation || !m_vkEmulation->needsImageLayoutAdjustment()) {
             return false;
         }
         for (uint32_t i = 0; i < count; ++i) {
@@ -8037,6 +8068,41 @@ class VkDecoderGlobalState::Impl {
     }
 
     template <typename VkImageMemoryBarrierType>
+    void processSingleImageMemoryBarrierLocked(CommandBufferInfo* cmdBufferInfo,
+                                               const VkImageMemoryBarrierType& barrier)
+        REQUIRES(mMutex) {
+        VkImage img = getIMBImage(barrier);
+        auto* imageInfo = gfxstream::base::find(mImageInfo, img);
+        if (!imageInfo) {
+            return;
+        }
+        const VkImageLayout newLayout = getIMBNewLayout(barrier);
+        const bool isLayoutTransition = (barrier.oldLayout != newLayout);
+        // Update image layout in CommandBufferInfo (do not overwrite an existing layout on a
+        // same-layout barrier such as an in-renderpass subpass self-dependency, which would
+        // clobber the renderpass's attachmentFinalLayouts).
+        if (isLayoutTransition ||
+            cmdBufferInfo->imageLayouts.find(img) == cmdBufferInfo->imageLayouts.end()) {
+            cmdBufferInfo->imageLayouts[img] = newLayout;
+        }
+
+        if (!imageInfo->boundColorBuffer.has_value()) {
+            return;
+        }
+        HandleType cb = imageInfo->boundColorBuffer.value();
+        if (getIMBSrcQueueFamilyIndex(barrier) == VK_QUEUE_FAMILY_EXTERNAL) {
+            cmdBufferInfo->acquiredColorBuffers.insert(cb);
+        }
+        if (getIMBDstQueueFamilyIndex(barrier) == VK_QUEUE_FAMILY_EXTERNAL) {
+            cmdBufferInfo->releasedColorBuffers.insert(cb);
+        }
+        if (isLayoutTransition ||
+            cmdBufferInfo->cbLayouts.find(cb) == cmdBufferInfo->cbLayouts.end()) {
+            cmdBufferInfo->cbLayouts[cb] = newLayout;
+        }
+    }
+
+    template <typename VkImageMemoryBarrierType>
     void processImageMemoryBarrierLocked(VkCommandBuffer commandBuffer,
                                          uint32_t imageMemoryBarrierCount,
                                          const VkImageMemoryBarrierType* pImageMemoryBarriers)
@@ -8045,69 +8111,98 @@ class VkDecoderGlobalState::Impl {
         if (!cmdBufferInfo) return;
 
         for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
-            VkImage img = getIMBImage(pImageMemoryBarriers[i]);
-            auto* imageInfo = gfxstream::base::find(mImageInfo, img);
-            if (!imageInfo) {
-                continue;
-            }
-            const VkImageLayout newLayout = getIMBNewLayout(pImageMemoryBarriers[i]);
-            const bool isLayoutTransition = (pImageMemoryBarriers[i].oldLayout != newLayout);
-            // Update image layout in CommandBufferInfo (do not overwrite an existing layout on a
-            // same-layout barrier such as an in-renderpass subpass self-dependency, which would
-            // clobber the renderpass's attachmentFinalLayouts).
-            if (isLayoutTransition ||
-                cmdBufferInfo->imageLayouts.find(img) == cmdBufferInfo->imageLayouts.end()) {
-                cmdBufferInfo->imageLayouts[img] = newLayout;
-            }
-
-            if (!imageInfo->boundColorBuffer.has_value()) {
-                continue;
-            }
-            HandleType cb = imageInfo->boundColorBuffer.value();
-            if (getIMBSrcQueueFamilyIndex(pImageMemoryBarriers[i]) == VK_QUEUE_FAMILY_EXTERNAL) {
-                cmdBufferInfo->acquiredColorBuffers.insert(cb);
-            }
-            if (getIMBDstQueueFamilyIndex(pImageMemoryBarriers[i]) == VK_QUEUE_FAMILY_EXTERNAL) {
-                cmdBufferInfo->releasedColorBuffers.insert(cb);
-            }
-            if (isLayoutTransition ||
-                cmdBufferInfo->cbLayouts.find(cb) == cmdBufferInfo->cbLayouts.end()) {
-                cmdBufferInfo->cbLayouts[cb] = newLayout;
-            }
+            processSingleImageMemoryBarrierLocked(cmdBufferInfo, pImageMemoryBarriers[i]);
         }
     }
 
+    template <typename VkImageMemoryBarrierType>
+    bool isShadowImageReleaseBarrier(const CommandBufferInfo* cmdBufferInfo, VkImage img,
+                                     const VkImageMemoryBarrierType& guestBarrier) {
+        const VkImageLayout guestOldLayout = guestBarrier.oldLayout;
+        const VkImageLayout guestNewLayout = getIMBNewLayout(guestBarrier);
+        const bool isLayoutTransition = (guestOldLayout != guestNewLayout);
+        const bool isExternalRelease =
+            getIMBDstQueueFamilyIndex(guestBarrier) == VK_QUEUE_FAMILY_EXTERNAL;
+        const bool isExternalAcquire =
+            getIMBSrcQueueFamilyIndex(guestBarrier) == VK_QUEUE_FAMILY_EXTERNAL;
+        const bool wasRenderedInCmdBuffer =
+            cmdBufferInfo &&
+            cmdBufferInfo->renderedShadowImages.find(img) !=
+                cmdBufferInfo->renderedShadowImages.end();
+        return isExternalRelease ||
+               (!isExternalAcquire && isLayoutTransition &&
+                (wasRenderedInCmdBuffer ||
+                 guestOldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+                 guestOldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
+                 guestNewLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+                 guestNewLayout == VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR));
+    }
+
+    static VkImageLayout resolveShadowImagePreBarrierHostLayout(
+        const CommandBufferInfo* cmdBufferInfo, VkImage img, const ImageInfo& imageInfo) {
+        VkImageLayout layout = imageInfo.layout;
+        if (cmdBufferInfo) {
+            auto layoutIt = cmdBufferInfo->imageLayouts.find(img);
+            if (layoutIt != cmdBufferInfo->imageLayouts.end()) {
+                layout = layoutIt->second;
+            }
+        }
+        if ((layout == VK_IMAGE_LAYOUT_UNDEFINED || layout == VK_IMAGE_LAYOUT_PREINITIALIZED) &&
+            cmdBufferInfo &&
+            cmdBufferInfo->renderedShadowImages.find(img) !=
+                cmdBufferInfo->renderedShadowImages.end()) {
+            layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
+        return layout;
+    }
+
+    // Updates command-buffer barrier tracking and prepares host barriers for ShadowedImageMemory
+    // images:
+    // 1. Rewrites `oldLayout == VK_IMAGE_LAYOUT_UNDEFINED` to the pre-barrier host layout on
+    //    release barriers so the host barrier does not discard `optimalImage` contents before
+    //    `syncShadowImageForImageBarriersLocked` copies `optimalImage -> linearImage`.
+    // 2. Strips `VK_QUEUE_FAMILY_EXTERNAL` since `optimalImage` uses host-private device-local
+    //    memory.
     template <typename BarrierType>
-    void stripExternalQueueFamilyForShadowedImagesLocked(
-        uint32_t count, const BarrierType** barriers,
-        std::vector<BarrierType>* mappedBarriers) REQUIRES(mMutex) {
-        bool needsStrip = false;
+    void processAndPrepareImageBarriersLocked(CommandBufferInfo* cmdBufferInfo, uint32_t count,
+                                              const BarrierType* guestBarriers,
+                                              const BarrierType** hostBarriers,
+                                              std::vector<BarrierType>* mappedBarriers)
+        REQUIRES(mMutex) {
         for (uint32_t i = 0; i < count; ++i) {
-            if ((*barriers)[i].srcQueueFamilyIndex != VK_QUEUE_FAMILY_EXTERNAL &&
-                (*barriers)[i].dstQueueFamilyIndex != VK_QUEUE_FAMILY_EXTERNAL) {
-                continue;
+            const VkImage img = getIMBImage((*hostBarriers)[i]);
+            const auto* imageInfo = gfxstream::base::find(mImageInfo, img);
+            const bool isShadowed =
+                imageInfo &&
+                std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState);
+
+            VkImageLayout preservedOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bool rewriteOldLayout = false;
+            bool stripExternalQueueFamily = false;
+            if (isShadowed) {
+                if ((*hostBarriers)[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+                    isShadowImageReleaseBarrier(cmdBufferInfo, img, guestBarriers[i])) {
+                    preservedOldLayout =
+                        resolveShadowImagePreBarrierHostLayout(cmdBufferInfo, img, *imageInfo);
+                    rewriteOldLayout = (preservedOldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                                        preservedOldLayout != VK_IMAGE_LAYOUT_PREINITIALIZED);
+                }
+                stripExternalQueueFamily =
+                    ((*hostBarriers)[i].srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+                     (*hostBarriers)[i].dstQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL);
             }
-            const auto* imageInfo = gfxstream::base::find(mImageInfo, getIMBImage((*barriers)[i]));
-            if (imageInfo &&
-                std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState)) {
-                needsStrip = true;
-                break;
-            }
-        }
-        if (!needsStrip) {
-            return;
-        }
-        if (mappedBarriers->empty()) {
-            mappedBarriers->assign(*barriers, *barriers + count);
-            *barriers = mappedBarriers->data();
-        }
-        for (uint32_t i = 0; i < count; ++i) {
-            const auto* imageInfo =
-                gfxstream::base::find(mImageInfo, getIMBImage((*mappedBarriers)[i]));
-            if (imageInfo &&
-                std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState)) {
-                if ((*mappedBarriers)[i].srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
-                    (*mappedBarriers)[i].dstQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL) {
+
+            processSingleImageMemoryBarrierLocked(cmdBufferInfo, (*hostBarriers)[i]);
+
+            if (rewriteOldLayout || stripExternalQueueFamily) {
+                if (mappedBarriers->empty()) {
+                    mappedBarriers->assign(*hostBarriers, *hostBarriers + count);
+                    *hostBarriers = mappedBarriers->data();
+                }
+                if (rewriteOldLayout) {
+                    (*mappedBarriers)[i].oldLayout = preservedOldLayout;
+                }
+                if (stripExternalQueueFamily) {
                     (*mappedBarriers)[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     (*mappedBarriers)[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 }
@@ -8134,6 +8229,8 @@ class VkDecoderGlobalState::Impl {
         const VkImageLayout linearTransferLayout =
             isRelease ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
                       : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        const VkFormat imageFormat = imageInfo->imageCreateInfoShallow.format;
+        const VkImageAspectFlags aspectMask = getFormatAspects(imageFormat);
         VkImageMemoryBarrier toTransfer[2] = {
             {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -8148,7 +8245,7 @@ class VkDecoderGlobalState::Impl {
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = shadowed->optimalImage,
-                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                .subresourceRange = {aspectMask, 0, 1, 0, 1},
             },
             {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -8162,26 +8259,38 @@ class VkDecoderGlobalState::Impl {
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = shadowed->linearImage,
-                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                .subresourceRange = {aspectMask, 0, 1, 0, 1},
             },
         };
         vk->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2,
                                  toTransfer);
 
-        const VkImageCopy region = {
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffset = {0, 0, 0},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .dstOffset = {0, 0, 0},
-            .extent = imageInfo->imageCreateInfoShallow.extent,
-        };
+        auto blitInfoOpt = getBlitInfo(imageFormat, imageInfo->imageCreateInfoShallow.extent);
+        if (!blitInfoOpt || blitInfoOpt->imageCopies.empty()) {
+            blitInfoOpt = BlitInfo{
+                .imageCopies =
+                    {
+                        VkImageCopy{
+                            .srcSubresource = {aspectMask, 0, 0, 1},
+                            .srcOffset = {0, 0, 0},
+                            .dstSubresource = {aspectMask, 0, 0, 1},
+                            .dstOffset = {0, 0, 0},
+                            .extent = imageInfo->imageCreateInfoShallow.extent,
+                        },
+                    },
+            };
+        }
         if (isRelease) {
             vk->vkCmdCopyImage(commandBuffer, shadowed->optimalImage, optimalTransferLayout,
-                               shadowed->linearImage, linearTransferLayout, 1, &region);
+                               shadowed->linearImage, linearTransferLayout,
+                               static_cast<uint32_t>(blitInfoOpt->imageCopies.size()),
+                               blitInfoOpt->imageCopies.data());
         } else {
             vk->vkCmdCopyImage(commandBuffer, shadowed->linearImage, linearTransferLayout,
-                               shadowed->optimalImage, optimalTransferLayout, 1, &region);
+                               shadowed->optimalImage, optimalTransferLayout,
+                               static_cast<uint32_t>(blitInfoOpt->imageCopies.size()),
+                               blitInfoOpt->imageCopies.data());
         }
 
         VkImageMemoryBarrier fromTransfer[2] = {
@@ -8197,7 +8306,7 @@ class VkDecoderGlobalState::Impl {
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = shadowed->optimalImage,
-                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                .subresourceRange = {aspectMask, 0, 1, 0, 1},
             },
             {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -8206,13 +8315,13 @@ class VkDecoderGlobalState::Impl {
                     isRelease ? static_cast<VkAccessFlags>(VK_ACCESS_TRANSFER_WRITE_BIT)
                               : static_cast<VkAccessFlags>(VK_ACCESS_TRANSFER_READ_BIT),
                 .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
-                                 VK_ACCESS_HOST_READ_BIT,
+                                  VK_ACCESS_HOST_READ_BIT,
                 .oldLayout = linearTransferLayout,
                 .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = shadowed->linearImage,
-                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                .subresourceRange = {aspectMask, 0, 1, 0, 1},
             },
         };
         vk->vkCmdPipelineBarrier(
@@ -8240,24 +8349,18 @@ class VkDecoderGlobalState::Impl {
             }
             const VkImageLayout guestOldLayout = pGuestImageMemoryBarriers[i].oldLayout;
             const VkImageLayout guestNewLayout = getIMBNewLayout(pGuestImageMemoryBarriers[i]);
-            const VkImageLayout adjustedNewLayout = m_vkEmulation->adjustImageLayout(guestNewLayout);
+            const VkImageLayout adjustedNewLayout =
+                m_vkEmulation ? m_vkEmulation->adjustImageLayout(guestNewLayout) : guestNewLayout;
             const bool isLayoutTransition = (guestOldLayout != guestNewLayout);
             auto* shadowed =
                 std::get_if<ImageInfo::ShadowedImageMemory>(&imageInfo->memoryState);
             if (!shadowed) {
                 continue;
             }
-            const bool isExternalRelease =
-                getIMBDstQueueFamilyIndex(pGuestImageMemoryBarriers[i]) == VK_QUEUE_FAMILY_EXTERNAL;
             const bool isExternalAcquire =
                 getIMBSrcQueueFamilyIndex(pGuestImageMemoryBarriers[i]) == VK_QUEUE_FAMILY_EXTERNAL;
             const bool isRelease =
-                isExternalRelease ||
-                (!isExternalAcquire && isLayoutTransition &&
-                 (guestOldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
-                  guestOldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
-                  guestNewLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
-                  guestNewLayout == VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR));
+                isShadowImageReleaseBarrier(cmdBufferInfo, img, pGuestImageMemoryBarriers[i]);
             const bool isAcquire =
                 !isRelease &&
                 (isExternalAcquire ||
@@ -8296,15 +8399,8 @@ class VkDecoderGlobalState::Impl {
             if (!shadowed) {
                 continue;
             }
-            VkImageLayout currentLayout = imageInfo->layout;
-            auto layoutIt = commandBufferInfo->imageLayouts.find(img);
-            if (layoutIt != commandBufferInfo->imageLayouts.end()) {
-                currentLayout = layoutIt->second;
-            }
-            if (currentLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-                currentLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
-                currentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            }
+            const VkImageLayout currentLayout =
+                resolveShadowImagePreBarrierHostLayout(commandBufferInfo, img, *imageInfo);
             recordShadowImageCopyLocked(vk, commandBuffer, commandBufferInfo, img, imageInfo,
                                         shadowed, /*isRelease=*/true, currentLayout);
         }
@@ -8353,10 +8449,9 @@ class VkDecoderGlobalState::Impl {
         DeviceInfo* deviceInfo = gfxstream::base::find(mDeviceInfo, cmdBufferInfo->device);
         if (!deviceInfo) return;
 
-        processImageMemoryBarrierLocked(commandBuffer, imageMemoryBarrierCount,
-                                        hostImageMemoryBarriers);
-        stripExternalQueueFamilyForShadowedImagesLocked(
-            imageMemoryBarrierCount, &hostImageMemoryBarriers, &mappedImageMemoryBarriers);
+        processAndPrepareImageBarriersLocked(cmdBufferInfo, imageMemoryBarrierCount,
+                                             guestImageMemoryBarriers, &hostImageMemoryBarriers,
+                                             &mappedImageMemoryBarriers);
 
         if (!deviceInfo->emulateTextureEtc2 && !deviceInfo->emulateTextureAstc) {
             vk->vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
@@ -8523,14 +8618,11 @@ class VkDecoderGlobalState::Impl {
         DeviceInfo* deviceInfo = gfxstream::base::find(mDeviceInfo, cmdBufferInfo->device);
         if (!deviceInfo) return;
 
-        processImageMemoryBarrierLocked(commandBuffer, pDependencyInfo->imageMemoryBarrierCount,
-                                        pDependencyInfo->pImageMemoryBarriers);
-
         const VkImageMemoryBarrier2* hostImageMemoryBarriers =
             pDependencyInfo->pImageMemoryBarriers;
-        stripExternalQueueFamilyForShadowedImagesLocked(pDependencyInfo->imageMemoryBarrierCount,
-                                                        &hostImageMemoryBarriers,
-                                                        &mappedImageMemoryBarriers);
+        processAndPrepareImageBarriersLocked(
+            cmdBufferInfo, pDependencyInfo->imageMemoryBarrierCount, guestImageMemoryBarriers,
+            &hostImageMemoryBarriers, &mappedImageMemoryBarriers);
         if (hostImageMemoryBarriers != pDependencyInfo->pImageMemoryBarriers) {
             mappedDependencyInfo.pImageMemoryBarriers = hostImageMemoryBarriers;
             pDependencyInfo = &mappedDependencyInfo;
@@ -8767,12 +8859,6 @@ class VkDecoderGlobalState::Impl {
     bool mapHostVisibleMemoryToGuestPhysicalAddressLocked(VulkanDispatch* vk, VkDevice device,
                                                           VkDeviceMemory memory, uint64_t physAddr)
         REQUIRES(mMutex) {
-        if (!m_vkEmulation->getFeatures().GlDirectMem.enabled() &&
-            !m_vkEmulation->getFeatures().VirtioGpuNext.enabled()) {
-            // GFXSTREAM_INFO("%s: Tried to use direct mapping "
-            // "while GlDirectMem is not enabled!");
-        }
-
         auto* info = gfxstream::base::find(mMemoryInfo, memory);
         if (!info) return false;
 
@@ -9115,7 +9201,10 @@ class VkDecoderGlobalState::Impl {
         // offset is guest-controlled; do not hand back a pointer past the end of the allocation.
         if (offset > info->size) return VK_ERROR_MEMORY_MAP_FAILED;
 
-        *ppData = (void*)((uint8_t*)info->ptr + offset);
+        // The guest never dereferences this value (it uses its own GPA mapping
+        // of the same memory).  Do NOT leak the host VA into the wire reply;
+        // return a non-null sentinel so the guest's null-check still passes.
+        *ppData = (void*)(uintptr_t)1;
         return VK_SUCCESS;
     }
 
@@ -9323,6 +9412,7 @@ class VkDecoderGlobalState::Impl {
         if (fence != VK_NULL_HANDLE) {
             auto fenceInfo = gfxstream::base::find(mFenceInfo, fence);
             if (fenceInfo != nullptr) {
+                fenceInfo->setState(FenceInfo::State::kWaitable);
                 fenceInfo->latestUse = aniCompletedWaitable;
             }
         }
@@ -9434,10 +9524,12 @@ class VkDecoderGlobalState::Impl {
     VkResult on_vkMapMemoryIntoAddressSpaceGOOGLE(gfxstream::base::BumpPool* pool,
                                                   VkSnapshotApiCallHandle, Boxed<VkDevice> boxed_device,
                                                   VkDeviceMemory memory, uint64_t* pAddress) {
+        if (!pAddress) return VK_ERROR_MEMORY_MAP_FAILED;
+
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        if (!m_vkEmulation->getFeatures().GlDirectMem.enabled()) {
+        if (!getFeatures().GlDirectMem.enabled()) {
             GFXSTREAM_ERROR(
                 "FATAL: Tried to use direct mapping "
                 "while GlDirectMem is not enabled!");
@@ -9457,7 +9549,11 @@ class VkDecoderGlobalState::Impl {
         auto* info = gfxstream::base::find(mMemoryInfo, memory);
         if (!info) return VK_ERROR_INITIALIZATION_FAILED;
 
-        *pAddress = (uint64_t)(uintptr_t)info->ptr;
+        // Only the sub-page offset relative to `pageAlignedHva` is used by the
+        // guest (`GoldfishAddressSpaceBlock::guestPtr()` adds `host_addr & (kPageSize - 1)`).
+        // Return just that offset so upper host virtual address bits are never leaked.
+        *pAddress = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info->ptr) -
+                                          reinterpret_cast<uintptr_t>(info->pageAlignedHva));
 
         return VK_SUCCESS;
     }
@@ -11495,9 +11591,21 @@ class VkDecoderGlobalState::Impl {
         auto queue = unbox_VkQueue(boxed_queue);
         auto vk = dispatch_VkQueue(boxed_queue);
 
+        auto markFenceSubmitted = [this, fence]() {
+            if (fence == VK_NULL_HANDLE) return;
+            std::lock_guard<std::mutex> lock(mMutex);
+            if (auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence)) {
+                fenceInfo->setState(FenceInfo::State::kWaitable);
+            }
+        };
+
         if (!hasTimelineSemaphoreSubmitInfo) {
             (void)pool;
-            return vk->vkQueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
+            VkResult res = vk->vkQueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
+            if (res == VK_SUCCESS) {
+                markFenceSubmitted();
+            }
+            return res;
         } else {
             std::vector<VkPipelineStageFlags> waitDstStageMasks;
             VkTimelineSemaphoreSubmitInfoKHR currTsSi = {
@@ -11519,13 +11627,18 @@ class VkDecoderGlobalState::Impl {
             VkBindSparseInfo currBi;
 
             VkResult res;
+            bool fenceSubmitted = false;
 
             for (uint32_t i = 0; i < bindInfoCount; ++i) {
                 const VkTimelineSemaphoreSubmitInfoKHR* tsSi =
                     vk_find_struct<VkTimelineSemaphoreSubmitInfoKHR>(pBindInfo + i);
                 if (!tsSi) {
                     res = vk->vkQueueBindSparse(queue, 1, pBindInfo + i, fence);
-                    if (VK_SUCCESS != res) return res;
+                    if (VK_SUCCESS != res) {
+                        if (fenceSubmitted) markFenceSubmitted();
+                        return res;
+                    }
+                    fenceSubmitted = true;
                     continue;
                 }
 
@@ -11544,7 +11657,10 @@ class VkDecoderGlobalState::Impl {
                 currSi.pSignalSemaphores = nullptr;
 
                 res = vk->vkQueueSubmit(queue, 1, &currSi, nullptr);
-                if (VK_SUCCESS != res) return res;
+                if (VK_SUCCESS != res) {
+                    if (fenceSubmitted) markFenceSubmitted();
+                    return res;
+                }
 
                 currBi = pBindInfo[i];
 
@@ -11556,7 +11672,10 @@ class VkDecoderGlobalState::Impl {
                 currBi.pSignalSemaphores = nullptr;
 
                 res = vk->vkQueueBindSparse(queue, 1, &currBi, nullptr);
-                if (VK_SUCCESS != res) return res;
+                if (VK_SUCCESS != res) {
+                    if (fenceSubmitted) markFenceSubmitted();
+                    return res;
+                }
 
                 currTsSi.waitSemaphoreValueCount = 0;
                 currTsSi.pWaitSemaphoreValues = nullptr;
@@ -11568,11 +11687,20 @@ class VkDecoderGlobalState::Impl {
                 currSi.signalSemaphoreCount = pBindInfo[i].signalSemaphoreCount;
                 currSi.pSignalSemaphores = pBindInfo[i].pSignalSemaphores;
 
-                res =
-                    vk->vkQueueSubmit(queue, 1, &currSi, i == bindInfoCount - 1 ? fence : nullptr);
-                if (VK_SUCCESS != res) return res;
+                VkFence submitFence = (i == bindInfoCount - 1) ? fence : VK_NULL_HANDLE;
+                res = vk->vkQueueSubmit(queue, 1, &currSi, submitFence);
+                if (VK_SUCCESS != res) {
+                    if (fenceSubmitted) markFenceSubmitted();
+                    return res;
+                }
+                if (submitFence != VK_NULL_HANDLE) {
+                    fenceSubmitted = true;
+                }
             }
 
+            if (fenceSubmitted) {
+                markFenceSubmitted();
+            }
             return VK_SUCCESS;
         }
     }
@@ -12344,6 +12472,13 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
+    static ExternalFencePool<VulkanDispatch>::PooledFenceState pooledFenceState(
+        const FenceInfo& fenceInfo) {
+        return fenceInfo.isNotWaitable()
+                   ? ExternalFencePool<VulkanDispatch>::PooledFenceState::kIdleUnsignaled
+                   : ExternalFencePool<VulkanDispatch>::PooledFenceState::kPendingOrSignaled;
+    }
+
     // Whether a pooled external fence can be bound to a new guest fence.
     bool canRecycleExternalFence(VkFence fence) {
         std::lock_guard<std::mutex> lock(mSyncFdFencesMutex);
@@ -12985,13 +13120,11 @@ class VkDecoderGlobalState::Impl {
             // Get the first queue / queueFamilyIndex
             // that does show up.
             for (const auto& it : deviceInfo->queues) {
-                auto index = it.first;
-                for (auto& deviceQueue : it.second) {
-                    *queue = deviceQueue;
-                    *queueFamilyIndex = index;
-                    *queueMutex = mQueueInfo.at(deviceQueue).queueMutex.get();
-                    return true;
-                }
+                if (it.second.empty()) continue;
+                *queue = it.second[0];
+                *queueFamilyIndex = it.first;
+                *queueMutex = mQueueInfo.at(*queue).queueMutex.get();
+                return true;
             }
             // Didn't find anything, fail.
             return false;
@@ -14072,6 +14205,13 @@ class VkDecoderGlobalState::Impl {
 
     std::unordered_map<LinearImageCreateInfo, LinearImageProperties, LinearImageCreateInfo::Hash>
         mLinearImageProperties GUARDED_BY(mMutex);
+
+    // Temporary hook for studio-only vk_decoder_global_state_internal_unittest.cpp.
+    struct InternalTestTag {};
+    explicit Impl(InternalTestTag) : m_vk(vkDispatch()), m_vkEmulation(nullptr) {}
+    friend struct VkDecoderGlobalStateInternalTestPeer;
+
+    gfxstream::host::FeatureSet mTestFeatures;
 };
 
 VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
@@ -14096,6 +14236,9 @@ VkDecoderGlobalState* VkDecoderGlobalState::get() {
     }
     return sGlobalDecoderState;
 }
+
+// static
+VkDecoderGlobalState* VkDecoderGlobalState::tryGet() { return sGlobalDecoderState; }
 
 // static
 void VkDecoderGlobalState::reset() {
