@@ -516,7 +516,12 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void createTrivialContext(HandleType shared, HandleType* contextOut,
                               HandleType* surfOut) NO_THREAD_SAFETY_ANALYSIS;
 
-    void setShuttingDown() { m_shuttingDown = true; }
+    void setShuttingDown() {
+        m_shuttingDown = true;
+        if (m_emulationVk) {
+            m_emulationVk->setShuttingDown();
+        }
+    }
     bool isShuttingDown() const { return m_shuttingDown; }
     bool compose(uint32_t bufferSize, void* buffer, bool post = true);
     // When false is returned, the callback won't be called. The callback will
@@ -1332,6 +1337,7 @@ std::unique_ptr<FrameBuffer::Impl> FrameBuffer::Impl::Create(FrameBuffer* frameb
 #endif
         } else {
             impl->m_vulkanEnabled = true;
+            impl->m_features = impl->m_emulationVk->getFeatures();
             if (impl->m_features.VulkanNativeSwapchain.enabled()) {
                 impl->m_vkInstance = impl->m_emulationVk->getInstance();
             }
@@ -2591,6 +2597,10 @@ void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
 
     for (auto& cb : callbacks) {
         cb();
+    }
+    if (m_emulationVk && puid <= UINT32_MAX) {
+        vk::VkDecoderGlobalState::get()->cleanupContextExportedSemaphoreSyncs(
+            static_cast<uint32_t>(puid));
     }
 }
 
@@ -4366,9 +4376,9 @@ std::future<void> FrameBuffer::Impl::blockPostWorker(std::future<void> continueS
 
 void FrameBuffer::Impl::asyncWaitForGpuVulkanWithCb(uint64_t deviceHandle, uint64_t fenceHandle,
                                                     FenceCompletionCallback cb) {
-    (void)deviceHandle;
     SyncThread::get()->triggerWaitVkWithCompletionCallback(
-        vk::Boxed<VkFence>::fromRaw(fenceHandle), std::move(cb));
+        vk::Boxed<VkDevice>::fromRaw(deviceHandle), vk::Boxed<VkFence>::fromRaw(fenceHandle),
+        std::move(cb));
 }
 
 void FrameBuffer::Impl::asyncWaitForGpuVulkanQsriWithCb(uint64_t image,
