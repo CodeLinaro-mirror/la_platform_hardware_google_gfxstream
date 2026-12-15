@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -76,13 +77,19 @@ class AndroidNativeBufferInfo {
                                                  std::mutex* queueMutex,
                                                  uint32_t waitSemaphoreCount,
                                                  const VkSemaphore* pWaitSemaphores,
-                                                 int* pNativeFenceFd);
+                                                 int* pNativeFenceFd,
+                                                 std::function<void()> onDeviceLost = {});
+
+    void signalQsriTimeline() {
+        if (mQsriTimeline) {
+            mQsriTimeline->signalNextPresentAndPoll();
+        }
+    }
 
     AsyncResult registerQsriCallback(VkImage image, VkQsriTimeline::Callback callback);
 
    private:
-    // Temporary friend for studio-only vk_decoder_global_state_internal_unittest.cpp.
-    friend struct VkDecoderGlobalStateInternalTestPeer;
+    friend struct AndroidNativeBufferInfoTestPeer;
     AndroidNativeBufferInfo() = default;
 
     VulkanDispatch* mDeviceDispatch = nullptr;
@@ -158,7 +165,7 @@ class AndroidNativeBufferInfo {
        public:
         QsriWaitFencePool(VulkanDispatch*, VkDevice);
         ~QsriWaitFencePool();
-        VkFence getFenceFromPool();
+        VkResult getFenceFromPool(VkFence* outFence);
         void returnFence(VkFence fence);
 
        private:

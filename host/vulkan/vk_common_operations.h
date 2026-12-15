@@ -569,6 +569,7 @@ class VkEmulation {
 #endif
 
    private:
+    friend struct AndroidNativeBufferInfoTestPeer;
     VkEmulation() = default;
 
     std::optional<host::RepresentativeColorBufferMemoryTypeInfo>
