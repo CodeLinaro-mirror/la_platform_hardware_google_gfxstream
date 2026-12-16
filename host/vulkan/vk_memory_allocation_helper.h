@@ -28,6 +28,7 @@ typedef void* MTLResource_id;
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -115,11 +116,21 @@ using HostMemoryBacking = std::variant<
     gfxstream::base::SharedMemory,
     gfxstream::base::HeapMemory>;
 
+#if defined(__ANDROID__)
+struct AhbReleaser {
+    void operator()(AHardwareBuffer* buffer) const { AHardwareBuffer_release(buffer); }
+};
+using OwnedAhb = std::unique_ptr<AHardwareBuffer, AhbReleaser>;
+#endif
+
 // Owns the optional external memory import/export pNext node and any OS descriptor whose lifetime
-// must span the vkAllocateMemory call (e.g. Win32 NT handles, or POSIX file descriptors until the
-// driver takes ownership after a successful import).
+// must span the vkAllocateMemory call (e.g. Win32 NT handles, Android AHardwareBuffers, or POSIX
+// file descriptors until the driver takes ownership after a successful import).
 struct ExternalMemoryChainNode {
     ManagedDescriptor ownedDescriptor;
+#if defined(__ANDROID__)
+    OwnedAhb ownedAhb;
+#endif
     std::variant<
         std::monostate,
         VkExportMemoryAllocateInfo,
@@ -143,6 +154,9 @@ struct ImportedColorBufferAllocationInfo {
     VkDeviceSize allocationSize = 0;
     uint32_t hostMemoryTypeIndex = 0;
     bool dedicatedAllocation = false;
+    bool isLinearOrHostVisible = false;
+    bool usesDrmFormatModifier = false;
+    bool isAndroidHardwareBuffer = false;
     void* mappedPtr = nullptr;
 };
 
@@ -161,6 +175,11 @@ struct VkMemoryAllocationInputs {
     bool deviceHasDmaBufExt = false;
     bool deviceUsesAstcCpuDecompression = false;
     bool isSnapshotLoading = false;
+    // Set when pAllocateInfo chains VkMemoryDedicatedAllocateInfo with a non-null image
+    // that is eligible for ShadowedImageMemory / linear replacement in vkBindImageMemory().
+    bool dedicatedImageEligibleForShadowBind = false;
+    VkImageTiling dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
+    uint32_t dedicatedImageMemoryTypeBits = 0;
     std::optional<ImportedColorBufferAllocationInfo> importedColorBufferInfo;
     std::optional<ImportedBufferAllocationInfo> importedBufferInfo;
 };
@@ -171,6 +190,9 @@ class VkExternalMemoryProvider {
    public:
     virtual ~VkExternalMemoryProvider() = default;
 
+    // Returns a duplicated external memory handle for the given ColorBuffer. On Android,
+    // implementations must return an acquired AHardwareBuffer reference whose ownership is
+    // transferred to ExternalMemoryChainNode::ownedAhb.
     virtual std::optional<ExternalHandleInfo> dupColorBufferExtMemoryHandle(
         uint32_t colorBufferHandle) = 0;
     virtual void* getColorBufferHostPointer(uint32_t colorBufferHandle) = 0;

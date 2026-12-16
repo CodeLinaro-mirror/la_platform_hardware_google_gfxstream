@@ -22,8 +22,10 @@
 
 #include <stdlib.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -33,6 +35,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
+#include <vector>
 
 #include "vk_vvl_configuration.h"
 
@@ -90,9 +93,12 @@ class ExternalFencePool {
     }
 
     // Returns a reusable fence from the pool matching `pCreateInfo`, skipping fences for which
-    // `canReuse` returns false.
-    VkFence pop(const VkFenceCreateInfo* pCreateInfo,
-                const std::function<bool(VkFence)>& canReuse = nullptr) {
+    // `canReuse` returns false. If `onBeforeReuse` is provided, it is invoked after removing the
+    // fence from the pool and before resetting it.
+    VkResult pop(const VkFenceCreateInfo* pCreateInfo, VkFence* outFence,
+                 const std::function<bool(VkFence)>& canReuse = nullptr,
+                 const std::function<void(VkFence)>& onBeforeReuse = nullptr) {
+        *outFence = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         bool needsReset = false;
         const bool wantSignaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
@@ -106,6 +112,7 @@ class ExternalFencePool {
                 });
             }
             if (it == mPool.end()) {
+                VkResult error = VK_SUCCESS;
                 it = std::find_if(mPool.begin(), mPool.end(), [&](const PooledFence& entry) {
                     if (entry.state != PooledFenceState::kPendingOrSignaled) {
                         return false;
@@ -116,7 +123,8 @@ class ExternalFencePool {
                     VkResult status = m_vk->vkGetFenceStatus(mDevice, entry.fence);
                     if (status != VK_SUCCESS) {
                         if (status != VK_NOT_READY) {
-                            VK_CHECK(status);
+                            error = status;
+                            return true;
                         }
 
                         // Status is valid, but fence is not yet signaled
@@ -124,21 +132,44 @@ class ExternalFencePool {
                     }
                     return true;
                 });
+                if (error != VK_SUCCESS) {
+                    return error;
+                }
                 needsReset = !wantSignaled;
             }
             if (it == mPool.end()) {
-                return VK_NULL_HANDLE;
+                return VK_SUCCESS;
             }
 
             fence = it->fence;
             mPool.erase(it);
         }
 
-        if (needsReset) {
-            VK_CHECK(m_vk->vkResetFences(mDevice, 1, &fence));
+        if (onBeforeReuse) {
+            onBeforeReuse(fence);
         }
 
-        return fence;
+        if (needsReset) {
+            VkResult res = m_vk->vkResetFences(mDevice, 1, &fence);
+            if (res != VK_SUCCESS) {
+                add(fence, PooledFenceState::kPendingOrSignaled);
+                return res;
+            }
+        }
+
+        *outFence = fence;
+        return VK_SUCCESS;
+    }
+
+    bool remove(VkFence fence) {
+        gfxstream::base::AutoLock lock(mLock);
+        auto it = std::find_if(mPool.begin(), mPool.end(),
+                               [fence](const PooledFence& entry) { return entry.fence == fence; });
+        if (it == mPool.end()) {
+            return false;
+        }
+        mPool.erase(it);
+        return true;
     }
 
     std::vector<VkFence> popAll() {
@@ -170,6 +201,42 @@ struct BoundMemoryRange {
    VkDeviceSize size;
 };
 
+// Coordinates one-shot, thread-safe publication and teardown of a direct-mapped
+// KVM/hypervisor memory region shared between MemoryInfo and the
+// goldfish_address_space deallocation callback.
+struct DirectMapState {
+    enum State : uint8_t {
+        kMapping = 0,
+        kCancelPending = 1,
+        kMapped = 2,
+        kUnmapping = 3,
+        kUnmapped = 4,
+    };
+
+    const uint64_t gpa;
+    const uint64_t sizeToPage;
+    const bool hasDeallocationCallback;
+
+    std::atomic<uint8_t> unmapState{kMapping};
+    std::atomic<bool> callbackFinished{false};
+    // Guarded by VkDecoderGlobalState::Impl::mDirectMappedGpasMutex.
+    bool callbacksClaimed = false;
+    // Written only while holding both VkDecoderGlobalState::Impl::mDirectMappedGpasMutex and
+    // doneMutex (in that order); may be read while holding either mutex.
+    bool cleanupInProgress = false;
+    // Guarded by doneMutex. Set once the claiming on_vkFreeMemory() finishes freeMemoryLocked()
+    // (or observes the entry already extracted), so concurrent on_vkFreeMemorySyncGOOGLE()
+    // callers wait until the Vulkan driver free has completed.
+    bool memoryFreeFinished = false;
+    std::mutex doneMutex;
+    std::condition_variable doneCv;
+
+    DirectMapState(uint64_t gpa, uint64_t sizeToPage, bool hasDeallocationCallback)
+        : gpa(gpa),
+          sizeToPage(sizeToPage),
+          hasDeallocationCallback(hasDeallocationCallback) {}
+};
+
 // We always map the whole size on host.
 // This makes it much easier to implement
 // the memory map API.
@@ -178,12 +245,17 @@ struct MemoryInfo {
     // and unmap the mapped memory; only the owner of the mapped memory
     // should call unmap.
     bool needUnmap = false;
+    bool isHostVisible = false;
     // When ptr is null, it means the VkDeviceMemory object
-    // was not allocated with the HOST_VISIBLE property.
+    // is not currently mapped on the host (either non-HOST_VISIBLE or lazily unmapped).
     void* ptr = nullptr;
     VkDeviceSize size;
     // GLDirectMem info
     bool directMapped = false;
+    // Set under mMutex when on_vkFreeMemory() claims freeing ownership across an out-of-lock
+    // direct-map teardown, preventing concurrent frees from racing into a reused raw handle (ABA).
+    bool freeing = false;
+    std::shared_ptr<DirectMapState> directMapState;
     bool virtioGpuMapped = false;
     uint32_t caching = 0;
     uint64_t guestPhysAddr = 0;
@@ -204,8 +276,10 @@ struct MemoryInfo {
     std::optional<HandleType> boundBuffer;
     // ColorBuffer, provided via vkAllocateMemory().
     std::optional<HandleType> boundColorBuffer;
-    std::unordered_map<VkBuffer, BoundMemoryRange> bufferMemoryRanges;
     std::unordered_map<VkImage, BoundMemoryRange> optimalImageMemoryRanges;
+    // Waitables for in-flight submissions using a ShadowedImageMemory's linearImage backed by
+    // this VkDeviceMemory, so vkFreeMemory is deferred until those submissions complete.
+    std::vector<DeviceOpWaitable> pendingUses;
 };
 
 // to track VkEvent states
@@ -260,6 +334,30 @@ struct ExternalFenceInfo {
     VkExternalFenceHandleTypeFlagBits supportedFenceHandleTypes;
 };
 
+struct AsyncDeviceWaitState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    uint32_t activeOps = 0;
+    bool closing = false;
+    std::atomic<bool> deviceLost{false};
+};
+
+// Per-queue-family pool of one-time command buffers used to prepend/append ShadowedImageMemory
+// acquire/release copies (linearImage <-> optimalImage) in on_vkQueueSubmit() when a consumer
+// reads or writes a shadowed image without an inline pipeline barrier.
+struct ShadowSyncCommandPool {
+    struct InFlightCommandBuffer {
+        VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
+        DeviceOpWaitable completion;
+    };
+
+    std::mutex mutex;
+    bool destroyed = false;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    std::deque<InFlightCommandBuffer> inFlight;
+    std::vector<VkCommandBuffer> freeList;
+};
+
 struct DeviceInfo {
     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
     std::vector<std::string> enabledExtensionNames;
@@ -275,8 +373,13 @@ struct DeviceInfo {
     std::unique_ptr<ExternalFencePool<VulkanDispatch>> externalFencePool = nullptr;
     std::unique_ptr<GpuDecompressionPipelineManager> decompPipelines = nullptr;
     DeviceOpTrackerPtr deviceOpTracker = nullptr;
+    std::shared_ptr<AsyncDeviceWaitState> asyncWaitState = std::make_shared<AsyncDeviceWaitState>();
+    // Keyed by queueFamilyIndex; lazily created on demand when shadowed images are synced.
+    std::unordered_map<uint32_t, std::shared_ptr<ShadowSyncCommandPool>> shadowSyncPools;
     std::optional<uint32_t> virtioGpuContextId;
     uint32_t maxImageDimension2D = 0;  // Physical device limit cached for efficient validation
+    // Host-mapped allocations tracked for emulated-coherent cache maintenance.
+    std::unordered_set<VkDeviceMemory> emulatedCoherentMemories;
 
     bool needEmulatedDecompression(VkFormat format) {
         return (emulateTextureEtc2 && isEtc2(format)) ||
@@ -296,6 +399,16 @@ struct PhysicalQueuePendingOps {
         std::vector<VkSubmitInfo> mSubmitInfos;
         std::vector<VkSubmitInfo2> mSubmitInfo2s;
         VkFence mFence;
+        DeviceOpWaitable mCompletion;
+        // Invoked if this deferred call is discarded/aborted before reaching host vkQueueSubmit,
+        // so its DeviceOpWaitable completes and any tracker-owned fence is destroyed.
+        std::function<void()> mOnAborted;
+
+        ~DeferredSubmitCall() {
+            if (mOnAborted) {
+                mOnAborted();
+            }
+        }
 
         bool addSubmitInfo(const VkSubmitInfo& submit) {
             VkSubmitInfo submitInfoCopied;
@@ -458,6 +571,10 @@ struct ImageInfo {
         // The Gfxstream-created VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT memory bound to
         // `optimalImage` used for rendering-to and sampling-from.
         VkDeviceMemory optimalImageMemory = VK_NULL_HANDLE;
+
+        // Waitables for all in-flight host queue submissions (or deferred virtual-queue submits)
+        // that referenced `linearImage` or `optimalImage` in a shadow sync or guest command buffer.
+        std::vector<DeviceOpWaitable> pendingUses;
     };
     struct NormalImageMemory {
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -533,6 +650,7 @@ struct FenceInfo {
         kWaitable,      // A submission is made, or created as signaled
         kWaiting,       // Fence waitable status is acknowledged
         kDestroyed,     // Owning device is being destroyed
+        kDeviceLost,    // Owning device became lost
     };
 
     // Shared with waiters, so that they can wait for the fence to become waitable without
@@ -547,26 +665,57 @@ struct FenceInfo {
             return state == State::kDestroyed;
         }
 
-        // Blocks until `state` leaves `kNotWaitable` (or `startTime + timeoutNs` elapses).
+        bool isDeviceLost() const {
+            std::lock_guard<std::mutex> lock(mutex);
+            return state == State::kDeviceLost;
+        }
+
+        // Blocks until `state` leaves `kNotWaitable` (or `startTime + timeoutNs` elapses), or
+        // `shouldStop` returns true (polled at most every 100 ms with no lock held).
         // Transitions `kWaitable` to `kWaiting` and returns the observed state, or `kNotWaitable`
         // on timeout.
         State waitUntilWaitable(std::chrono::steady_clock::time_point startTime,
-                                uint64_t timeoutNs) {
-            std::unique_lock<std::mutex> lock(mutex);
-            auto isReady = [this] { return state != State::kNotWaitable; };
-            const auto maxTimeout = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::time_point::max() - startTime);
-            if (timeoutNs >= static_cast<uint64_t>(maxTimeout.count())) {
-                cv.wait(lock, isReady);
-            } else if (!cv.wait_until(lock, startTime + std::chrono::nanoseconds(timeoutNs),
-                                      isReady)) {
-                return State::kNotWaitable;
+                                uint64_t timeoutNs,
+                                const std::function<bool()>& shouldStop = nullptr) {
+            constexpr uint64_t kMaxWaitSliceNs = 100ULL * 1000ULL * 1000ULL;
+            while (true) {
+                if (shouldStop && shouldStop()) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    return state;
+                }
+                uint64_t waitSliceNs = kMaxWaitSliceNs;
+                bool timedOutAfterSlice = false;
+                if (timeoutNs != UINT64_MAX) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const uint64_t elapsedNs =
+                        now > startTime
+                            ? static_cast<uint64_t>(
+                                  std::chrono::duration_cast<std::chrono::nanoseconds>(now -
+                                                                                       startTime)
+                                      .count())
+                            : 0;
+                    const uint64_t remainingNs =
+                        (timeoutNs > elapsedNs) ? (timeoutNs - elapsedNs) : 0;
+                    if (remainingNs <= waitSliceNs) {
+                        waitSliceNs = remainingNs;
+                        timedOutAfterSlice = true;
+                    }
+                }
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    auto isReady = [this] { return state != State::kNotWaitable; };
+                    if (cv.wait_for(lock, std::chrono::nanoseconds(waitSliceNs), isReady)) {
+                        if (state == State::kDestroyed || state == State::kDeviceLost) {
+                            return state;
+                        }
+                        state = State::kWaiting;
+                        return State::kWaiting;
+                    }
+                }
+                if (timedOutAfterSlice) {
+                    return State::kNotWaitable;
+                }
             }
-            if (state == State::kDestroyed) {
-                return State::kDestroyed;
-            }
-            state = State::kWaiting;
-            return State::kWaiting;
         }
     };
     std::shared_ptr<WaitState> waitState = std::make_shared<WaitState>();
@@ -582,17 +731,50 @@ struct FenceInfo {
             if (waitState->state == State::kDestroyed) {
                 return;
             }
+            if (waitState->state == State::kDeviceLost && state != State::kDestroyed) {
+                return;
+            }
             waitState->state = state;
         }
         waitState->cv.notify_all();
     }
 
     bool external = false;
+    uint64_t generation = 0;
+    uint32_t pendingExportWaits = 0;
+    bool recycleWhenExportWaitsDone = false;
 
     // If this fence was used in an additional host operation that must be waited
     // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
     // the waitable that tracking that host operation.
     std::optional<DeviceOpWaitable> latestUse;
+};
+
+struct ExportedSemaphoreSyncKey {
+    VkDevice device = VK_NULL_HANDLE;
+    uint64_t syncId = 0;
+
+    bool operator==(const ExportedSemaphoreSyncKey& other) const {
+        return device == other.device && syncId == other.syncId;
+    }
+
+    struct Hash {
+        size_t operator()(const ExportedSemaphoreSyncKey& k) const {
+            return std::hash<VkDevice>{}(k.device) ^
+                   (std::hash<uint64_t>{}(k.syncId) + 0x9e3779b97f4a7c15ULL +
+                    (std::hash<VkDevice>{}(k.device) << 6) +
+                    (std::hash<VkDevice>{}(k.device) >> 2));
+        }
+    };
+};
+
+struct ExportedSemaphoreSyncInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t contextId = 0;
+    VulkanDispatch* vk = nullptr;
+    VkFence underlying = VK_NULL_HANDLE;
+    std::shared_ptr<void> fenceLifetime;
+    bool tracksOrigFenceWait = false;
 };
 
 struct SemaphoreInfo {
@@ -604,6 +786,9 @@ struct SemaphoreInfo {
     // upon before destruction (e.g. as part of a vkAcquireImageANDROID() call),
     // the waitable that tracking that host operation.
     std::optional<DeviceOpWaitable> latestUse;
+    VkFence latestFence = VK_NULL_HANDLE;
+    uint64_t latestFenceGeneration = 0;
+    std::weak_ptr<void> latestFenceLifetime;
 
     bool isSignaled{false};        // only valid for binary semaphore
     uint64_t lastSignalValue = 0;  // Only valid when the virtual queue feature is enabled
@@ -647,6 +832,8 @@ struct DescriptorSetLayoutInfo {
     VkDescriptorSetLayoutCreateInfo createInfo;
     std::vector<VkDescriptorSetLayoutBinding> bindings;
     std::vector<VkDescriptorBindingFlags> bindingFlags;
+    bool hasUpdateAfterBind = false;
+    bool hasUpdateAfterBindStorageImage = false;
 };
 
 struct DescriptorUpdateTemplateInfo {
@@ -738,13 +925,24 @@ struct DescriptorSetInfo {
         std::optional<HandleType> boundColorBuffer;
     };
 
+    struct ShadowedImageBinding {
+        VkImage image = VK_NULL_HANDLE;
+        VkDescriptorType descriptorType = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+        std::weak_ptr<bool> imageViewAlive;
+    };
+
     VkDevice device;
     VkDescriptorPool pool;
     VkDescriptorSetLayout unboxedLayout = 0;
+    bool hasUpdateAfterBind = false;
+    bool hasUpdateAfterBindStorageImage = false;
     std::vector<std::unordered_map<uint32_t, DescriptorWrite>> allWrites;
     std::vector<uint32_t> bindingDescriptorCounts;
     std::vector<VkDescriptorType> bindingDescriptorTypes;
     std::vector<VkDescriptorSetLayoutBinding> bindings;
+    // Keyed by ((uint64_t)bindingIndex << 32) | arrayElementIndex; only populated for
+    // ShadowedImageMemory targets so vkQueueSubmit does not scan bindless descriptor arrays.
+    std::unordered_map<uint64_t, ShadowedImageBinding> shadowedImageWrites;
 };
 
 struct ShaderModuleInfo {
@@ -787,12 +985,85 @@ struct FramebufferInfo {
 
 typedef std::function<void()> PreprocessFunc;
 struct CommandBufferInfo {
+    struct ShadowSyncEvent {
+        enum class Type : uint8_t {
+            kAcquireBarrier,
+            kReleaseFlush,
+            kReadImage,
+            kBindDescriptorSet,
+            kExecuteSecondary,
+            kOptimalLayout,
+            kLinearLayout,
+            kRearmStorageImage,
+        };
+        Type type = Type::kAcquireBarrier;
+        union {
+            VkImage image;
+            VkDescriptorSet descriptorSet;
+            VkCommandBuffer subCmd;
+        };
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        static ShadowSyncEvent AcquireBarrier(VkImage img) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kAcquireBarrier;
+            ev.image = img;
+            return ev;
+        }
+        static ShadowSyncEvent ReleaseFlush(VkImage img) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kReleaseFlush;
+            ev.image = img;
+            return ev;
+        }
+        static ShadowSyncEvent ReadImage(VkImage img) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kReadImage;
+            ev.image = img;
+            return ev;
+        }
+        static ShadowSyncEvent BindDescriptorSet(VkDescriptorSet ds) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kBindDescriptorSet;
+            ev.descriptorSet = ds;
+            return ev;
+        }
+        static ShadowSyncEvent ExecuteSecondary(VkCommandBuffer cb) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kExecuteSecondary;
+            ev.subCmd = cb;
+            return ev;
+        }
+        static ShadowSyncEvent OptimalLayout(VkImage img, VkImageLayout newLayout) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kOptimalLayout;
+            ev.image = img;
+            ev.layout = newLayout;
+            return ev;
+        }
+        static ShadowSyncEvent LinearLayout(VkImage img, VkImageLayout newLayout) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kLinearLayout;
+            ev.image = img;
+            ev.layout = newLayout;
+            return ev;
+        }
+        static ShadowSyncEvent RearmStorageImage(VkImage img) {
+            ShadowSyncEvent ev{};
+            ev.type = Type::kRearmStorageImage;
+            ev.image = img;
+            return ev;
+        }
+    };
+
     std::vector<PreprocessFunc> preprocessFuncs = {};
     std::vector<VkCommandBuffer> subCmds = {};
     VkDevice device = VK_NULL_HANDLE;
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     Boxed<VkCommandBuffer> boxed;
     DebugUtilsHelper debugUtilsHelper = DebugUtilsHelper::withUtilsDisabled();
+    bool inRenderPassContinue = false;
+    bool hasBoundUpdateAfterBindStorageImage = false;
 
     // Most recently bound compute pipeline and descriptor sets. We save it here so that we can
     // restore it after doing emulated texture decompression.
@@ -804,7 +1075,17 @@ struct CommandBufferInfo {
     std::vector<uint32_t> dynamicOffsets;
     std::unordered_set<HandleType> acquiredColorBuffers;
     std::unordered_set<HandleType> releasedColorBuffers;
+    // Shadowed images rendered as color attachments in a render pass / dynamic rendering.
     std::unordered_set<VkImage> renderedShadowImages;
+    // Shadowed images written by transfer copy ops.
+    std::unordered_set<VkImage> writtenShadowImages;
+    // Shadowed images bound via VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptors.
+    std::unordered_set<VkImage> storageBoundShadowImages;
+    // Shadowed images already flushed (optimalImage -> linearImage) in this command buffer.
+    std::unordered_set<VkImage> flushedShadowImages;
+    std::unordered_set<VkImage> acquiredShadowImages;
+    std::unordered_set<VkImage> readShadowImages;
+    std::vector<ShadowSyncEvent> shadowSyncEvents;
     std::unordered_map<HandleType, VkImageLayout> cbLayouts;
     std::unordered_map<VkImage, VkImageLayout> imageLayouts;
     std::unordered_map<VkImage, VkImageLayout> shadowLinearImageLayouts;
@@ -814,6 +1095,8 @@ struct CommandBufferInfo {
 
     void reset() {
         subCmds.clear();
+        inRenderPassContinue = false;
+        hasBoundUpdateAfterBindStorageImage = false;
         computePipeline = VK_NULL_HANDLE;
         firstSet = 0;
         descriptorLayout = VK_NULL_HANDLE;
@@ -823,6 +1106,12 @@ struct CommandBufferInfo {
         acquiredColorBuffers.clear();
         releasedColorBuffers.clear();
         renderedShadowImages.clear();
+        writtenShadowImages.clear();
+        storageBoundShadowImages.clear();
+        flushedShadowImages.clear();
+        acquiredShadowImages.clear();
+        readShadowImages.clear();
+        shadowSyncEvents.clear();
         cbLayouts.clear();
         imageLayouts.clear();
         shadowLinearImageLayouts.clear();
@@ -865,6 +1154,9 @@ struct InstanceObjects {
         std::unordered_map<VkSemaphore, SemaphoreInfo> semaphores;
         std::unordered_map<VkShaderModule, ShaderModuleInfo> shaderModules;
         std::unordered_map<VkSamplerYcbcrConversion, SamplerYcbcrConversionInfo> samplerYcbcrConversions;
+        std::unordered_map<ExportedSemaphoreSyncKey, ExportedSemaphoreSyncInfo,
+                           ExportedSemaphoreSyncKey::Hash>
+            exportedSemaphoreSyncs;
     };
     std::vector<DeviceObjects> devices;
 };

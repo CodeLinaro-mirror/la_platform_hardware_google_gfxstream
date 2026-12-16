@@ -18,8 +18,10 @@
 #include "frame_buffer.h"
 
 #include <memory>
+#include <mutex>
 #include <thread>
 
+#include "gfxstream/common/logging.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
 #include "gfxstream/files/PathUtils.h"
 #include "gfxstream/host/address_space_graphics.h"
@@ -36,9 +38,12 @@
 #include "gfxstream/host/testing/SampleApplication.h"
 #include "gfxstream/host/testing/ShaderUtils.h"
 #include "gfxstream/host/window_operations.h"
+#include "gfxstream/strings.h"
 #include "gfxstream/system/System.h"
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/graphics_driver_lock.h"
+#include "common/gl_dispatch.h"
+#include "common/gles_context.h"
 #include "common/gles_pointer.h"
 #include "host/gl/gles2_dec/gles2_opcodes.h"
 #undef OP_last
@@ -169,6 +174,256 @@ class FrameBufferTest : public ::testing::Test {
 
 // Tests that framebuffer initialization and finalization works.
 TEST_F(FrameBufferTest, FrameBufferBasic) {
+}
+
+// Reproduces the spurious "TextureDraw::TextureDraw: GL error=0x500" error logged during
+// EmulationGl initialization on ANGLE-on-Lavapipe when GL_NUM_DEVICE_UUIDS_EXT is queried without
+// checking the host driver's GL_EXT_memory_object / GL_EXT_semaphore extensions or clearing
+// glGetError() (b/593774949).
+TEST(FrameBufferInitTest, NoTextureDrawGlError) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment());
+    if (!gfxstream::testing::IsGraphicsTestEnvironmentProvidingGlesDriver()) {
+        GTEST_SKIP() << "Requires a GLES driver.";
+    }
+
+    ASSERT_NE(nullptr, LazyLoadedEGLDispatch::get());
+    ASSERT_NE(nullptr, LazyLoadedGLESv2Dispatch::get());
+
+    std::mutex logMu;
+    std::vector<std::string> errorLogs;
+    struct ScopedLogCallbackReset {
+        ~ScopedLogCallbackReset() {
+            gfxstream::host::SetGfxstreamLogCallback(
+                [](gfxstream::host::LogLevel level, const char* file, int line,
+                   const char* function, const char* message) {
+                    FILE* f = (level <= gfxstream::host::LogLevel::kWarning) ? stderr : stdout;
+                    fprintf(f, "%s\n",
+                            gfxstream::host::GetDefaultFormattedLog(level, file, line, function,
+                                                                    message)
+                                .c_str());
+                });
+        }
+    } logCallbackGuard;
+
+    gfxstream::host::SetGfxstreamLogCallback(
+        [&](gfxstream::host::LogLevel level, const char* file, int line, const char* function,
+            const char* message) {
+            const std::string formatted =
+                gfxstream::host::GetDefaultFormattedLog(level, file, line, function, message);
+            if (level <= gfxstream::host::LogLevel::kError) {
+                std::lock_guard<std::mutex> lock(logMu);
+                errorLogs.push_back(formatted);
+            }
+            FILE* f = (level <= gfxstream::host::LogLevel::kWarning) ? stderr : stdout;
+            fprintf(f, "%s\n", formatted.c_str());
+        });
+
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_HEADLESS", "1");
+    gfxstream::host::FeatureSet features = {};
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+
+    const bool initialized = FrameBuffer::initialize(256, 256, features, /*useSubWindow=*/false);
+    struct ScopedFrameBufferFinalize {
+        bool active = false;
+        ~ScopedFrameBufferFinalize() {
+            if (active) {
+                FrameBuffer::finalize();
+            }
+        }
+    } fbGuard{initialized};
+    ASSERT_TRUE(initialized);
+
+    FrameBuffer* fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    ASSERT_NE(nullptr, fb->getEmulationGl());
+    {
+        auto rti = std::make_unique<RenderThreadInfo>();
+        rti->initGl(fb->getEmulationGl());
+        const HandleType ctx = fb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+        const HandleType surf = fb->createEmulatedEglWindowSurface(0, 16, 16);
+        struct ScopedContextCleanup {
+            FrameBuffer* fb = nullptr;
+            HandleType ctx = 0;
+            HandleType surf = 0;
+            bool bound = false;
+            ~ScopedContextCleanup() {
+                if (bound) {
+                    EXPECT_TRUE(fb->bindContext(0, 0, 0));
+                }
+                if (ctx != 0) {
+                    fb->destroyEmulatedEglContext(ctx);
+                }
+                if (surf != 0) {
+                    fb->destroyEmulatedEglWindowSurface(surf);
+                }
+            }
+        } ctxGuard{fb, ctx, surf, false};
+        ASSERT_NE(0u, ctx);
+        ASSERT_NE(0u, surf);
+        ASSERT_TRUE(fb->bindContext(ctx, surf, surf));
+        ctxGuard.bound = true;
+
+        GLDispatch& hostDispatch = GLEScontext::dispatcher();
+        hostDispatch.glGetError();
+        const std::string hostExts = getHostExtensionsString(&hostDispatch);
+        hostDispatch.glGetError();
+        if ((gfxstream::HasExtension(hostExts, "GL_EXT_memory_object") ||
+             gfxstream::HasExtension(hostExts, "GL_EXT_semaphore")) &&
+            hostDispatch.glGetUnsignedBytei_vEXT != nullptr) {
+            GLint numDeviceUuids = 0;
+            hostDispatch.glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &numDeviceUuids);
+            if (hostDispatch.glGetError() == GL_NO_ERROR && numDeviceUuids == 1) {
+                gl::EmulationGl::GlesUuid expectedUuid{};
+                hostDispatch.glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, expectedUuid.data());
+                if (hostDispatch.glGetError() == GL_NO_ERROR) {
+                    EXPECT_EQ(fb->getEmulationGl()->getGlesDeviceUuid(), expectedUuid);
+                }
+            }
+        } else {
+            EXPECT_FALSE(fb->getEmulationGl()->getGlesDeviceUuid().has_value());
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(logMu);
+        for (const auto& err : errorLogs) {
+            EXPECT_EQ(err.find("TextureDraw::TextureDraw: GL error="), std::string::npos)
+                << "Unexpected GL error leaked into TextureDraw initialization: " << err;
+        }
+    }
+}
+
+TEST(EmulationGlDeviceUuidTest, QueryGlesDeviceUuidRespectsHostExtensionsAndDispatch) {
+    struct FakeHostGlState {
+        std::string extensionsString;
+        std::vector<std::string> indexedExtensions;
+        std::vector<GLenum> queuedErrors;
+        size_t nextErrorIndex = 0;
+        GLint numDeviceUuids = 1;
+        int numDeviceUuidsQueries = 0;
+        GLenum errorOnNumUuids = GL_NO_ERROR;
+        GLenum errorOnGetUuid = GL_NO_ERROR;
+        gl::EmulationGl::GlesUuid uuid = {0, 1, 2,  3,  4,  5,  6,  7,
+                                          8, 9, 10, 11, 12, 13, 14, 15};
+
+        void reset() { *this = FakeHostGlState{}; }
+        bool hasPendingErrors() const { return nextErrorIndex < queuedErrors.size(); }
+    };
+
+    static FakeHostGlState* sState = nullptr;
+    FakeHostGlState state;
+    sState = &state;
+
+    GLDispatch& dispatch = GLEScontext::dispatcher();
+    struct ScopedHostDispatchOverride {
+        decltype(GLDispatch::glGetError) origGetError = GLDispatch::glGetError;
+        decltype(GLDispatch::glGetIntegerv) origGetIntegerv = GLDispatch::glGetIntegerv;
+        decltype(GLDispatch::glGetString) origGetString = GLDispatch::glGetString;
+        decltype(GLDispatch::glGetStringi) origGetStringi = GLDispatch::glGetStringi;
+        decltype(GLDispatch::glGetUnsignedBytei_vEXT) origGetUnsignedBytei =
+            GLDispatch::glGetUnsignedBytei_vEXT;
+
+        ~ScopedHostDispatchOverride() {
+            GLDispatch::glGetError = origGetError;
+            GLDispatch::glGetIntegerv = origGetIntegerv;
+            GLDispatch::glGetString = origGetString;
+            GLDispatch::glGetStringi = origGetStringi;
+            GLDispatch::glGetUnsignedBytei_vEXT = origGetUnsignedBytei;
+            sState = nullptr;
+        }
+    } dispatchGuard;
+
+    auto fakeGetError = []() -> GLenum {
+        if (sState->nextErrorIndex < sState->queuedErrors.size()) {
+            return sState->queuedErrors[sState->nextErrorIndex++];
+        }
+        return GL_NO_ERROR;
+    };
+    auto fakeGetIntegerv = [](GLenum pname, GLint* data) {
+        if (pname == GL_NUM_EXTENSIONS) {
+            *data = static_cast<GLint>(sState->indexedExtensions.size());
+        } else if (pname == GL_NUM_DEVICE_UUIDS_EXT) {
+            ++sState->numDeviceUuidsQueries;
+            *data = sState->numDeviceUuids;
+            if (sState->errorOnNumUuids != GL_NO_ERROR) {
+                sState->queuedErrors.push_back(sState->errorOnNumUuids);
+            }
+        }
+    };
+    auto fakeGetString = [](GLenum name) -> const GLubyte* {
+        if (name == GL_EXTENSIONS) {
+            return reinterpret_cast<const GLubyte*>(sState->extensionsString.c_str());
+        }
+        return nullptr;
+    };
+    auto fakeGetStringi = [](GLenum name, GLint index) -> const GLubyte* {
+        if (name == GL_EXTENSIONS && index >= 0 &&
+            static_cast<size_t>(index) < sState->indexedExtensions.size()) {
+            return reinterpret_cast<const GLubyte*>(sState->indexedExtensions[index].c_str());
+        }
+        return nullptr;
+    };
+    auto fakeGetUnsignedBytei = [](GLenum target, GLuint index, GLubyte* data) {
+        if (target == GL_DEVICE_UUID_EXT && index == 0) {
+            memcpy(data, sState->uuid.data(), sState->uuid.size());
+            if (sState->errorOnGetUuid != GL_NO_ERROR) {
+                sState->queuedErrors.push_back(sState->errorOnGetUuid);
+            }
+        }
+    };
+
+    GLDispatch::glGetError = fakeGetError;
+    GLDispatch::glGetIntegerv = fakeGetIntegerv;
+    GLDispatch::glGetString = fakeGetString;
+    GLDispatch::glGetStringi = fakeGetStringi;
+    GLDispatch::glGetUnsignedBytei_vEXT = fakeGetUnsignedBytei;
+
+    // Positive path: GL_EXT_memory_object advertised via glGetString.
+    state.extensionsString = "GL_OES_EGL_image GL_EXT_memory_object";
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), state.uuid);
+    EXPECT_EQ(1, state.numDeviceUuidsQueries);
+    EXPECT_FALSE(state.hasPendingErrors());
+
+    // Positive path: GL_EXT_semaphore advertised via glGetStringi with a stale prior error.
+    state.reset();
+    state.indexedExtensions = {"GL_OES_EGL_image", "GL_EXT_semaphore"};
+    state.queuedErrors = {GL_INVALID_OPERATION};
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), state.uuid);
+    EXPECT_EQ(1, state.numDeviceUuidsQueries);
+    EXPECT_FALSE(state.hasPendingErrors());
+
+    // Negative path: prefix-only extensions must not match or query GL_NUM_DEVICE_UUIDS_EXT.
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object_fd GL_EXT_semaphore_fd";
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+    EXPECT_EQ(0, state.numDeviceUuidsQueries);
+
+    // Negative path: missing host glGetUnsignedBytei_vEXT pointer must not yield a zeroed UUID.
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object";
+    GLDispatch::glGetUnsignedBytei_vEXT = nullptr;
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+    EXPECT_EQ(0, state.numDeviceUuidsQueries);
+    GLDispatch::glGetUnsignedBytei_vEXT = fakeGetUnsignedBytei;
+
+    // Negative path: multiple reported UUIDs are ignored.
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object";
+    state.numDeviceUuids = 2;
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+
+    // Negative path: GL errors from either query suppress the UUID and are cleared.
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object";
+    state.errorOnNumUuids = GL_INVALID_ENUM;
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+    EXPECT_FALSE(state.hasPendingErrors());
+
+    state.reset();
+    state.extensionsString = "GL_EXT_memory_object";
+    state.errorOnGetUuid = GL_INVALID_VALUE;
+    EXPECT_EQ(gl::EmulationGl::queryGlesDeviceUuid(dispatch), std::nullopt);
+    EXPECT_FALSE(state.hasPendingErrors());
 }
 
 // Tests the creation of a single color buffer for the framebuffer.
@@ -3459,7 +3714,7 @@ class FrameBufferGuestVulkanOnlyTest : public ::testing::Test {
         }
     }
 
-    bool initFrameBuffer(int width, int height, bool vulkanNativeSwapchain = true) {
+    bool initFrameBuffer(int width, int height, bool vulkanNativeSwapchain = false) {
         FeatureSet features = {};
         features.Vulkan.setEnabled(true);
         features.GuestVulkanOnly.setEnabled(true);
@@ -4775,6 +5030,221 @@ TEST_F(FrameBufferTest, RcSetProcessMetadataBoundsKeyAndValue) {
     setMetadata(kKey, sizeof(kKey), kNoNul, sizeof(kNoNul), 4096);
     EXPECT_EQ("xy", *mRenderThreadInfo->m_processName);
 }
+
+// Reproduces b/593774949 (Media3 DefaultShaderProgramPixelTest / PresentationPixelTest):
+// A texture allocated with glTexImage2D(..., nullptr) in a new EGL context and partially rendered
+// via an FBO without glClear() must not expose stale pixel data left behind in recycled backing
+// memory from a previously destroyed EGL context.
+TEST_F(FrameBufferTest, UninitializedTextureZeroInitializedAcrossContexts) {
+    auto gl = LazyLoadedGLESv2Dispatch::get();
+    constexpr GLsizei kWidth = 256;
+    constexpr GLsizei kHeight = 256;
+
+    static constexpr char kVertShader[] = R"(
+        attribute vec2 aPos;
+        void main() {
+            gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+    )";
+    static constexpr char kRedFragShader[] = R"(
+        precision mediump float;
+        void main() {
+            gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);
+        }
+    )";
+    static constexpr char kFragShader[] = R"(
+        precision mediump float;
+        void main() {
+            gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0);
+        }
+    )";
+    static constexpr GLfloat kFullQuad[] = {
+        -1.0f, -1.0f,
+         1.0f, -1.0f,
+        -1.0f,  1.0f,
+         1.0f,  1.0f,
+    };
+    // Quad covering only the right half of the FBO (NDC x in [0, 1], y in [-1, 1]).
+    static constexpr GLfloat kRightHalfQuad[] = {
+        0.0f, -1.0f,
+        1.0f, -1.0f,
+        0.0f,  1.0f,
+        1.0f,  1.0f,
+    };
+
+    // Keep a normal GL_TEXTURE_2D alive in another context (as Android apps/SystemUI always do)
+    // so ANGLE's Vulkan VMA pool retains its VkDeviceMemory block rather than unmapping it back
+    // to the OS kernel when Context 1's texture is freed.
+    HandleType pinnedCtx = mFb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+    HandleType pinnedSurf = mFb->createEmulatedEglWindowSurface(0, kWidth, kHeight);
+    ASSERT_NE(0u, pinnedCtx);
+    ASSERT_NE(0u, pinnedSurf);
+    ASSERT_TRUE(mFb->bindContext(pinnedCtx, pinnedSurf, pinnedSurf));
+    GLuint pinnedTex = 0;
+    gl->glGenTextures(1, &pinnedTex);
+    gl->glBindTexture(GL_TEXTURE_2D, pinnedTex);
+    gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kWidth, kHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     nullptr);
+    GLuint pinnedFbo = 0;
+    gl->glGenFramebuffers(1, &pinnedFbo);
+    gl->glBindFramebuffer(GL_FRAMEBUFFER, pinnedFbo);
+    gl->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pinnedTex, 0);
+    gl->glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    gl->glClear(GL_COLOR_BUFFER_BIT);
+    uint8_t pinnedPixel[4] = {};
+    gl->glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pinnedPixel);
+    ASSERT_EQ(255, pinnedPixel[2]);
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+
+    // Context 1: allocate textures, attach to an FBO, render solid red into them and read back
+    // (forcing ANGLE to materialize and write the VkImage memory), then destroy the context so
+    // their underlying allocations return to ANGLE's VMA suballocator pool.
+    {
+        HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+        HandleType surf1 = mFb->createEmulatedEglWindowSurface(0, kWidth, kHeight);
+        ASSERT_NE(0u, ctx1);
+        ASSERT_NE(0u, surf1);
+        ASSERT_TRUE(mFb->bindContext(ctx1, surf1, surf1));
+
+        GLint redProg = compileAndLinkShaderProgram(kVertShader, kRedFragShader);
+        ASSERT_GT(redProg, 0);
+        GLint redPosLoc = gl->glGetAttribLocation(redProg, "aPos");
+        ASSERT_GE(redPosLoc, 0);
+        GLuint vbo1 = 0;
+        gl->glGenBuffers(1, &vbo1);
+        gl->glBindBuffer(GL_ARRAY_BUFFER, vbo1);
+        gl->glBufferData(GL_ARRAY_BUFFER, sizeof(kFullQuad), kFullQuad, GL_STATIC_DRAW);
+
+        for (int i = 0; i < 4; ++i) {
+            GLuint tex1 = 0;
+            gl->glGenTextures(1, &tex1);
+            gl->glBindTexture(GL_TEXTURE_2D, tex1);
+            gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kWidth, kHeight, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, nullptr);
+
+            GLuint fbo1 = 0;
+            gl->glGenFramebuffers(1, &fbo1);
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, fbo1);
+            gl->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex1,
+                                       0);
+            ASSERT_EQ(GL_FRAMEBUFFER_COMPLETE, gl->glCheckFramebufferStatus(GL_FRAMEBUFFER));
+
+            gl->glUseProgram(redProg);
+            gl->glViewport(0, 0, kWidth, kHeight);
+            gl->glEnableVertexAttribArray(redPosLoc);
+            gl->glVertexAttribPointer(redPosLoc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+            gl->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            gl->glFinish();
+
+            uint8_t checkRed[4] = {};
+            gl->glReadPixels(kWidth / 4, kHeight / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, checkRed);
+            ASSERT_EQ(255, checkRed[0]);
+
+            gl->glDisableVertexAttribArray(redPosLoc);
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl->glDeleteFramebuffers(1, &fbo1);
+            gl->glDeleteTextures(1, &tex1);
+            gl->glFinish();
+        }
+        gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+        gl->glDeleteBuffers(1, &vbo1);
+        gl->glUseProgram(0);
+        gl->glDeleteProgram(redProg);
+        ASSERT_EQ(GL_NO_ERROR, gl->glGetError());
+
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglContext(ctx1);
+        mFb->destroyEmulatedEglWindowSurface(surf1);
+    }
+
+    // Context 2: create a fresh uninitialized texture of the same size, attach it to an FBO, and
+    // draw only into the right half WITHOUT calling glClear(). The undrawn left half must be
+    // zero-initialized rather than containing stale red pixels from Context 1.
+    {
+        HandleType ctx2 = mFb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+        HandleType surf2 = mFb->createEmulatedEglWindowSurface(0, kWidth, kHeight);
+        ASSERT_NE(0u, ctx2);
+        ASSERT_NE(0u, surf2);
+        ASSERT_TRUE(mFb->bindContext(ctx2, surf2, surf2));
+
+        GLint prog = compileAndLinkShaderProgram(kVertShader, kFragShader);
+        ASSERT_GT(prog, 0);
+        GLint posLoc = gl->glGetAttribLocation(prog, "aPos");
+        ASSERT_GE(posLoc, 0);
+
+        GLuint vbo = 0;
+        gl->glGenBuffers(1, &vbo);
+        gl->glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        gl->glBufferData(GL_ARRAY_BUFFER, sizeof(kRightHalfQuad), kRightHalfQuad, GL_STATIC_DRAW);
+
+        for (int iter = 0; iter < 4; ++iter) {
+            GLuint tex2 = 0;
+            gl->glGenTextures(1, &tex2);
+            gl->glBindTexture(GL_TEXTURE_2D, tex2);
+            gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kWidth, kHeight, 0, GL_RGBA,
+                             GL_UNSIGNED_BYTE, nullptr);
+
+            GLuint fbo2 = 0;
+            gl->glGenFramebuffers(1, &fbo2);
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, fbo2);
+            gl->glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex2,
+                                       0);
+            ASSERT_EQ(GL_FRAMEBUFFER_COMPLETE, gl->glCheckFramebufferStatus(GL_FRAMEBUFFER));
+
+            gl->glUseProgram(prog);
+            gl->glViewport(0, 0, kWidth, kHeight);
+            gl->glEnableVertexAttribArray(posLoc);
+            gl->glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+            gl->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            gl->glFinish();
+            ASSERT_EQ(GL_NO_ERROR, gl->glGetError());
+
+            uint8_t leftPixel[4] = {0xAA, 0xAA, 0xAA, 0xAA};
+            gl->glReadPixels(kWidth / 4, kHeight / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, leftPixel);
+            EXPECT_EQ(0, leftPixel[0])
+                << "iter " << iter << ": Undrawn left half leaked stale pixel from Context 1";
+            EXPECT_EQ(0, leftPixel[1]) << "iter " << iter;
+            EXPECT_EQ(0, leftPixel[2]) << "iter " << iter;
+            EXPECT_EQ(0, leftPixel[3]) << "iter " << iter;
+
+            uint8_t rightPixel[4] = {0, 0, 0, 0};
+            gl->glReadPixels(3 * kWidth / 4, kHeight / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                             rightPixel);
+            EXPECT_EQ(0, rightPixel[0]) << "iter " << iter;
+            EXPECT_EQ(255, rightPixel[1]) << "iter " << iter;
+            EXPECT_EQ(0, rightPixel[2]) << "iter " << iter;
+            EXPECT_EQ(255, rightPixel[3]) << "iter " << iter;
+
+            gl->glDisableVertexAttribArray(posLoc);
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl->glDeleteFramebuffers(1, &fbo2);
+            gl->glDeleteTextures(1, &tex2);
+            gl->glFinish();
+        }
+
+        gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+        gl->glDeleteBuffers(1, &vbo);
+        gl->glUseProgram(0);
+        gl->glDeleteProgram(prog);
+
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglContext(ctx2);
+        mFb->destroyEmulatedEglWindowSurface(surf2);
+    }
+
+    ASSERT_TRUE(mFb->bindContext(pinnedCtx, pinnedSurf, pinnedSurf));
+    gl->glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl->glDeleteFramebuffers(1, &pinnedFbo);
+    gl->glDeleteTextures(1, &pinnedTex);
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(pinnedCtx);
+    mFb->destroyEmulatedEglWindowSurface(pinnedSurf);
+}
+
 
 }  // namespace
 }  // namespace host
